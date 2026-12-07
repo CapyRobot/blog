@@ -10,7 +10,7 @@ enable_comments: true
 description: This article discusses the use of Petri Nets for modeling complex distributed systems. It explores the advantages and disadvantages of Petri Nets and their application in different layers of the robotics stack.
 ---
 
-1. ► {% post_link pnet_intro %}
+1. ► {% post_title %}
 2. {% post_link pnet_sw %}
 3. {% post_link pnet_example %}
 

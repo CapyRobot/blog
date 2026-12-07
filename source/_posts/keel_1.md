@@ -8,8 +8,10 @@ enable_comments: true
 description: Why C++ applications grow god classes, and how to structure one instead. Components with a lifecycle, a composition root in main(), and dependencies declared as types that the compiler checks, so the init and shutdown order is derived for you. Introduces keel, a single-header C++20 library built on these ideas.
 ---
 
-1. ► {% post_link keel_1 %}
+1. ► {% post_title %}
 2. {% post_link keel_2 %}
+3. {% post_link keel_3 %}
+4. `... WIP ...`
 
 ---
 
@@ -456,4 +458,4 @@ You can build all of this yourself. But I've already done it for you, with what 
 
 The complete `telemetryd` example is on [Compiler Explorer](https://godbolt.org/z/35K3ah1x5). Build and run it in your browser. Try removing a component from the composition, or using one you didn't declare, and read what the compiler tells you.
 
-**Next:** why init order is a graph, and what the compiler can check about it.
+> Next: {% post_link keel_2 %}

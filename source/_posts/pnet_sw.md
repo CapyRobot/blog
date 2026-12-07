@@ -11,7 +11,7 @@ description: This post discusses the challenges of using a Petri Net model to co
 ---
 
 1. {% post_link pnet_intro %}
-2. ► {% post_link pnet_sw %}
+2. ► {% post_title %}
 3. {% post_link pnet_example %}
 
 ---

@@ -12,7 +12,7 @@ description: An example of how to model and control a real-world system using a 
 
 1. {% post_link pnet_intro %}
 2. {% post_link pnet_sw %}
-3. ► {% post_link pnet_example %}
+3. ► {% post_title %}
 
 ---
 
