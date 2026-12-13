@@ -5,13 +5,17 @@ date: 2026-12-05
 tags:
  - C++
 enable_comments: true
-description: Startup and shutdown order is a property of the dependency graph, and a hand-written order is a copy of it that drifts. How declared dependencies let the compiler derive the order, report cycles by name, and roll back a failed startup. init/deinit vs start/stop. Optional and After edges.
+description: Startup and shutdown order is a property of the dependency graph, and a hand-written order is a copy of it that drifts. How declared dependencies let the compiler derive the order, report cycles by name, and roll back a failed startup. Constructors and destructors vs start/stop. Optional and after edges.
 ---
 
 1. {% post_link keel_1 %}
 2. ► {% post_title %}
 3. {% post_link keel_3 %}
 4. `... WIP ...`
+
+*Updated 2026-12-12:*
+- *The code and the API are updated to keel 0.3.*
+- *Added an introduction to custom lifecycle stages.*
 
 ---
 
@@ -25,13 +29,13 @@ A quick recap, in case you skipped the first post. If you didn't, you can skip t
 
 I built [keel](https://github.com/mcreduardo/keel), a library implementation of the design described in these posts. I use it to write the examples below. The design is simple enough for you to build it yourself.
 
-An application is made of *components*: coarse objects that live as long as the application, own a resource or hide a decision, and have a lifecycle. One place, the *composition root*, lists them and owns them. Each component declares what it uses on its class line, as types, and the compiler checks both sides: a component can't reach what it didn't declare, and the application can't leave out what somebody needs.
+An application is made of *components*: coarse objects that live as long as the application, own a resource or hide a decision, and have a lifecycle. One place, the *composition root*, lists them and owns them. Each component declares what it uses, as types, and the compiler checks both sides: a component can't reach what it didn't declare, and the application can't leave out what somebody needs.
 
 ```cpp
-class Logger : public keel::Component<Config> {
-    void init() override {
-        config_ = &getComponent<Config>(); // Only compiles because Config is explicitly listed as a dependency
-    }
+class Logger {
+public:
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies d) : config_(d.get<Config>()) {} // Only compiles because Config is explicitly listed as a dependency
     ...
 };
 ```
@@ -39,7 +43,8 @@ class Logger : public keel::Component<Config> {
 The example was `telemetryd`, a small agent that reads samples from a few devices, aggregates them on a worker pool, and exports a summary. Its composition root was one line, with the components in the "wrong" order on purpose:
 
 ```cpp
-using Telemetryd = keel::App<Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config, CliArgs>;
+using Telemetryd = keel::app<
+    keel::composition<keel::external<CliArgs>, Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config>>;
 ```
 
 And it still came up and went down in the right order: the logger first and the worker pool after it, then the reverse on shutdown, every time. I promised to explain how. I also left a warning in that post: if you build this yourself, the easy version keeps the order of the lines, and that rebuilds the bug the whole design was supposed to remove.
@@ -106,41 +111,44 @@ Startup bugs are loud. Issues usually fail immediately, on every run, on the dev
 
 By the time you shutdown, threads are running, timers are armed, callbacks are registered with things you don't own. A component that is torn down while a thread still uses it doesn't fail deterministically. It fails when the timing lines up, which is rarely on your machine and often in the field. And shutdown code is the least tested code in most applications: tests start the application, check something, and let the process exit.
 
-There's another reason shutdown is harder: it can't really fail. If a database connection fails to close, what do you do? Retry? Abort the shutdown? You're already leaving. That's why keel's `stop()` and `deinit()` are `noexcept`, just like destructors. An override without `noexcept` doesn't compile. A component whose cleanup can fail handles it itself, or logs it. The framework never has to decide what a half-finished shutdown means, because there is no such thing.
+There's another reason shutdown is harder: it can't really fail. If a database connection fails to close, what do you do? Retry? Abort the shutdown? You're already leaving. That's why keel's `stop()` is `noexcept`, just like destructors. A `stop()` without `noexcept` doesn't compile, and neither does a destructor that may throw. A component whose cleanup can fail handles it itself, or logs it. The framework never has to decide what a half-finished shutdown means, because there is no such thing.
 
 ## `start()` and `stop()`: When Activity Begins and Ends
 
-The first post used only two hooks, `init()` and `deinit()`, and said that `start()` and `stop()` exist. Here is what they're for.
+The first post used only the constructor and the destructor, and said that `start()` and `stop()` exist. Here is what they're for.
 
 A component's life has two different pairs of events:
 
-- **Resources.** Construction stores the arguments. `init()` acquires resources: opens files and devices, binds sockets, reads settings, resolves dependencies. `deinit()` releases them.
+- **Resources.** The constructor acquires resources: opens files and devices, binds sockets, reads settings, keeps its dependencies. The destructor releases them.
 - **Activity.** `start()` begins doing things: launches threads, accepts connections, arms timers, sends the first packet. `stop()` ends that activity.
 
-The point of the split is in two guarantees. `start()` runs only after every component in the application has finished `init()`, not just the ones this component depends on. That removes a whole class of bugs. And `stop()` runs for every component before any `deinit()`. So no component starts doing work while something in the application is half set up, and no component releases a resource while anything in the application is still active.
+The point of the split is in two guarantees. `start()` runs only after every component in the application has been constructed, not just the ones this component depends on. That removes a whole class of bugs. And `stop()` runs for every component before any destructor. So no component starts doing work while something in the application is half set up, and no component releases a resource while anything in the application is still active.
 
-Why not do this in constructors and destructors? A member-initializer list orders construction, and destruction in reverse. It has no way to say "the exporter must not send before everything it reads from is ready", or "the worker pool must stop running jobs before the logger it writes to goes away". Those are statements about activity, and they span the whole application, not just one object and its members.
+Why not do this in constructors and destructors? keel runs them in dependency order, and in reverse, but that order only relates a component to what it depends on. It has no way to say "the exporter must not send before everything in the application is ready", or "the worker pool must stop running jobs before anything a job touches goes away". Those are statements about activity, and they span the whole application, not just one object and its dependencies.
 
-Here's `telemetryd`'s worker pool, now with its threads in the right hooks:
+Here's `telemetryd`'s worker pool, now with its threads in the right hooks. A component opts into `start()` and `stop()` with one line, its `lifecycle`:
 
 ```cpp
-class WorkerPool : public keel::Component<Config, Logger> {
-    void init() override {
-        // keel: the Logger and Config components are guaranteed to be initialized
-        logger_ = &getComponent<Logger>();
-        num_workers_ = getComponent<Config>().workers();
-    }
-    void start() override {
-        // keel: the Logger and Config components are guaranteed to be started
+class WorkerPool {
+public:
+    using dependencies = keel::uses<Config, Logger>;
+    using lifecycle = keel::stages<keel::start_stop>;  // keel calls start() and stop()
+
+    explicit WorkerPool(dependencies d)
+        // keel: the Logger and Config components are guaranteed to be constructed
+        : logger_(d.get<Logger>()), num_workers_(d.get<Config>().workers()) {}
+    void start() {
+        // keel: every component in the application is guaranteed to be constructed
         for (int i = 0; i < num_workers_; ++i) threads_.emplace_back([this] { work(); });
-        logger_->info("worker pool started, " + std::to_string(num_workers_) + " threads");
+        logger_.info("worker pool started, " + std::to_string(num_workers_) + " threads");
     }
-    void stop() noexcept override {
-        // keel: the Logger and Config components are guaranteed **to have not** been stopped yet
+    void stop() noexcept {
+        // keel: the Logger and Config components are guaranteed **to have not** been destroyed yet
         // ... set done_, wake every thread ...
         for (auto& t : threads_) t.join();
-        logger_->info("worker pool stopped");  // the Logger is still up
+        logger_.info("worker pool stopped");  // the Logger is still up
     }
+    ...
 };
 ```
 
@@ -149,15 +157,15 @@ And the exporter, which now connects to its endpoint when it starts:
 ```cpp
 void Exporter::start() {
     if (offline_) {
-        logger_->error("exporter cannot connect to " + endpoint_);
+        logger_.error("exporter cannot connect to " + endpoint_);
         throw std::runtime_error("cannot connect to " + endpoint_);
     }
-    logger_->info("connected to " + endpoint_);
+    logger_.info("connected to " + endpoint_);
 }
-void Exporter::stop() noexcept { logger_->info("disconnected from " + endpoint_); }
+void Exporter::stop() noexcept { logger_.info("disconnected from " + endpoint_); }
 ```
 
-The rules are the same ones as for `init()` and `deinit()`. `start()` runs in dependency order, `stop()` in reverse. `init()` and `start()` may throw. If one does, keel rolls back: it stops what has started, in reverse, deinitializes everything that was initialized, in reverse, and rethrows your exception unchanged. One rule covers both phases: **a failed startup leaves nothing running and nothing held.**
+The rules are the same ones as for constructors and destructors. `start()` runs in dependency order, `stop()` in reverse. Constructors and `start()` may throw. If one does, keel rolls back: it stops what has started, in reverse, destroys everything that was constructed, in reverse, and rethrows your exception unchanged. One rule covers both phases: **a failed startup leaves nothing running and nothing held.**
 
 Run `telemetryd` with the endpoint unreachable, and the exporter's `start()` throws:
 
@@ -169,7 +177,6 @@ Run `telemetryd` with the endpoint unreachable, and the exporter's `start()` thr
 [info] aggregating 3 devices
 [info] worker pool started, 2 threads
 [error] exporter cannot connect to collector.local:9000
-[error] keel: component start failed with std::runtime_error, rolling back...
 [info] worker pool stopped
 [info] closed imu0
 [info] closed gps0
@@ -182,67 +189,94 @@ The worker pool had already started, so it is stopped. The devices were opened, 
 `main()` didn't change from the first post:
 
 ```cpp
-using Telemetryd = keel::App<Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config, CliArgs>;
+using Telemetryd = keel::app<
+    keel::composition<keel::external<CliArgs>, Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config>>;
 
 int main(int argc, char** argv) {
-    return keel::run<Telemetryd>(&Exporter::run, argc, argv);
+    CliArgs args(argc, argv);
+    return keel::run<Telemetryd>(&Exporter::run, args);
 }
 ```
 
-`keel::run` constructs the application, then runs `init()`, `start()`, `Exporter::run()`, `stop()` and `deinit()`, in that order, and shuts down even if `Exporter::run()` throws.
+`keel::run` constructs the application, then runs `start()`, `Exporter::run()` and `stop()`, then destroys the application, in that order, and shuts down even if `Exporter::run()` throws.
 
-Most components don't need `start()` and `stop()`. A config, a logger, a cache: `init()` and maybe `deinit()` are enough. The hooks are there for the ones that own activity. Sometimes, entire applications do not need it and both hooks can be completely omitted.
+Most components don't need `start()` and `stop()`. A config, a logger, a cache: a constructor and maybe a destructor are enough. The hooks are there for the ones that own activity, and only those declare the `lifecycle`. Sometimes, entire applications do not need it and the stage can be dropped completely: `keel::app<Parts, keel::stages<>>`.
 
 Here is the whole sequence, for any application. It's not keel's code exactly, but it's what keel does.
 
 ```cpp
 App app{args...};
     //< constructs every component, in dependency order
-    //< in case of failure, RAII handles cleanup
+    //< if a constructor throws, the ones already built are destroyed, in reverse
 
-std::size_t initialized = 0, started = 0;
+std::size_t started = 0;
 std::exception_ptr error;
 int result;
 try {
-    for (auto& c : app.components) { c.init(); ++initialized; }
     for (auto& c : app.components) { c.start(); ++started; }
     result = fn();  // Exporter::run(): runs until shutdown
 } catch (...) {
     error = std::current_exception();
 }
-for (auto& c : reverse(first_n(app.components, started))) c.stop();        // noexcept
-for (auto& c : reverse(first_n(app.components, initialized))) c.deinit();  // noexcept
+for (auto& c : reverse(first_n(app.components, started))) c.stop();  // noexcept
 if (error) std::rethrow_exception(error);
 return result;  // and app destroys every component, in reverse
 ```
 
-There is one way down, whatever happened on the way up. A component is stopped only if it started, and deinitialized only if it initialized. Construction needs no rollback code: the components are members of the `App`, so if a constructor throws, C++ destroys the ones already built, in reverse, like any other members.
+There is one way down, whatever happened on the way up. A component is stopped only if it started, and destroyed only if it was constructed. Construction needs no rollback code: if a constructor throws, keel destroys the ones already built, in reverse, like C++ does for the members of a class.
+
+### When `start/stop` are not enough
+
+`start/stop` is one stage, and keel doesn't know anything special about it. A stage is a type that says what to call on the way up and on the way down, and you can write your own. Say the devices must be calibrated once everything is constructed, before anything starts:
+
+```cpp
+struct calibration {
+    static constexpr std::string_view name = "calibration";
+    static void up(auto& c) { c.calibrate(); }
+    static void down(auto&) noexcept {}  // nothing to undo
+};
+
+class DeviceManager {
+public:
+    using dependencies = keel::uses<Config, Logger>;
+    using lifecycle = keel::stages<calibration>;
+    void calibrate();  // zero the IMU, wait for a GPS fix
+    // ...
+};
+
+using Telemetryd = keel::app<
+    keel::composition<keel::external<CliArgs>, Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config>,
+    keel::stages<calibration, keel::start_stop>>;
+```
+
+The app lists its stages in order. Every rule above holds for each of them: dependency order on the way up, reverse on the way down, and rollback if one throws. A robot arm that homes its axes before its control loop starts, or an ultrasound probe that calibrates before imaging, is the same few lines.
+
 
 ## The Order Is a Graph, Not a List
 
 So where does the order come from? From the declarations you already wrote. You can write it by hand correctly, but you simply do not need to.
 
-Every component lists its dependencies on its class line.
+Every component lists its dependencies in its class.
 
 ```cpp
-class Config : public keel::Component<CliArgs> { /* ... */ };
-class Logger : public keel::Component<Config> { /* ... */ };
-class WorkerPool : public keel::Component<Config, Logger> { /* ... */ };
-class Aggregator : public keel::Component<DeviceManager, WorkerPool, Logger> { /* ... */ };
+class Config { public: using dependencies = keel::uses<CliArgs>; /* ... */ };
+class Logger { public: using dependencies = keel::uses<Config>; /* ... */ };
+class WorkerPool { public: using dependencies = keel::uses<Config, Logger>; /* ... */ };
+class Aggregator { public: using dependencies = keel::uses<DeviceManager, WorkerPool, Logger>; /* ... */ };
 ```
 
-Each entry is an edge: `WorkerPool` needs `Config` and `Logger` before it. Together, the class lines *are* the dependency graph. Nobody has to draw it or maintain it separately.
+Each entry is an edge: `WorkerPool` needs `Config` and `Logger` before it. Together, these declarations *are* the dependency graph. Nobody has to draw it or maintain it separately.
 
 An order in which every component comes after its dependencies is a topological order of that graph, and computing one is a textbook algorithm. The one keel uses is Kahn's, from 1962: repeatedly pick a component whose dependencies have all been placed, place it, and repeat. If at some point nothing can be placed but components are left, they're waiting on each other, and that's a cycle.
 
 The composition root lists the components in any order:
 
 ```cpp
-using Telemetryd = keel::App<ReadyNotifier, Exporter, Metrics, Aggregator, WorkerPool, DeviceManager, Logger,
-                             Config, CliArgs>;
+using Telemetryd = keel::app<keel::composition<ReadyNotifier, Exporter, Metrics, Aggregator, WorkerPool,
+                                               DeviceManager, Logger, Config, keel::external<CliArgs>>>;
 ```
 
-(Two of these are new; I'll get to `Metrics` and `ReadyNotifier` below) The order keel derives is available as a `constexpr` array, `Telemetryd::initOrder()`. Printing it:
+(Two of these are new; I'll get to `Metrics` and `ReadyNotifier` below) The order keel derives is available as a `constexpr` array, `Telemetryd::init_order()`. Printing it:
 
 ```
 CliArgs
@@ -256,7 +290,7 @@ Exporter
 ReadyNotifier
 ```
 
-And here's the graph, drawn by `toDot()` from the same declarations, with that order on the nodes:
+And here's the graph, drawn by `to_dot()` from the same declarations, with that order on the nodes:
 
 ![telemetryd's dependency graph, with the derived init order numbered on each node: 1 CliArgs, 2 Config, 3 Logger, 4 Metrics, 5 WorkerPool, 6 DeviceManager, 7 Aggregator, 8 Exporter, 9 ReadyNotifier](/images/posts/keel_2/telemetryd2-graph.svg)
 
@@ -333,11 +367,11 @@ It's correct, but not completely useful. It tells you there's a cycle somewhere.
 Here is what I did with keel. Let's make the error a real one. `Config` would like to log that it loaded the file, so someone adds `Logger` to its list. But `Logger` reads its level from `Config`:
 
 ```cpp
-class Config : public keel::Component<CliArgs, Logger> {  // Config now logs, but Logger reads Config
+    using dependencies = keel::uses<CliArgs, Logger>;  // Config now logs, but Logger reads Config
 ```
 
 ```
-keel.hpp:930:19: error: static assertion failed due to requirement
+keel.hpp:1388:19: error: static assertion failed due to requirement
 'fixed<keel::detail::DependencyCycle<keel::detail::TypeList<Logger, Config>>>':
 keel: dependency cycle among the components in DependencyCycle<TypeList<...>>
 ```
@@ -364,21 +398,21 @@ Errors still come with instantiation notes. The first line names the mistake; th
 
 Compile-time cost is real but small. O(N²) in the number of components. Fine for tens or a hundred. MSVC's default `constexpr` step limit is about ten times lower than Clang's, so a composition of around a hundred components or more needs a flag there.
 
-## Not Every Edge Is a Use: `Optional<T>` and `After<T>`
+## Not Every Edge Is a Use: `optional<T>` and `after<T>`
 
 So far, every edge meant "I use this, so it comes first". Real applications have some other kinds of edges, and conflating them is how hand-written orders get their worst comments (`"// must be after X, don't ask"`).
 
-### `Optional<T>`: use it if it's there
+### `optional<T>`: use it if it's there
 
 `telemetryd` now has a `Metrics` component that counts things. The exporter would like to count exports, but it can live without metrics: a debug build, a test, a stripped-down deployment might not compose `Metrics` at all.
 
 ```cpp
-class Exporter : public keel::Component<keel::Optional<Metrics>, Aggregator, Config, CliArgs, Logger> {
+class Exporter {
+public:
+    using dependencies = keel::uses<keel::optional<Metrics>, Aggregator, Config, CliArgs, Logger>;
     // ...
-    void init() override {
-        // ...
-        metrics_ = findComponent<Metrics>();  // nullptr if Metrics isn't composed
-    }
+    explicit Exporter(dependencies d)
+        : metrics_(d.find<Metrics>()) /* , ... */ {}  // nullptr if Metrics isn't composed
     int run() {
         // ... in the loop:
         if (metrics_ != nullptr) metrics_->count("exports");
@@ -386,55 +420,58 @@ class Exporter : public keel::Component<keel::Optional<Metrics>, Aggregator, Con
 };
 ```
 
-`findComponent<T>()` returns a pointer, `nullptr` if `Metrics` isn't composed. If it is, it comes before the exporter, like any dependency. Remove `Metrics` from the composition root, and the application still compiles and runs.
+`d.find<T>()` returns a pointer, `nullptr` if `Metrics` isn't composed. If it is, it comes before the exporter, like any dependency. Remove `Metrics` from the composition root, and the application still compiles and runs.
 
-The access matches the promise. On an `Optional<T>`, `getComponent<T>()` (which returns a reference) doesn't compile, and the error tells you what to use instead:
+The access matches the promise. On an `optional<T>`, `d.get<T>()` (which returns a reference) doesn't compile, and the error tells you what to use instead:
 
 ```bash
-keel.hpp:539:27: error: static assertion failed due to requirement
-'!detail::contains<Metrics, keel::detail::TypeList<Metrics>>':
-keel: T is declared keel::Optional<T>; use findComponent<T>(), which may return nullptr
-telemetryd2.cpp:261:21: note: in instantiation of function template specialization
-'keel::Component<Aggregator, Config, CliArgs, Logger, keel::Optional<Metrics>>::getComponent<Metrics>' requested here
+keel.hpp:594:31: error: static assertion failed due to requirement 'detail::alwaysFalse<Metrics>':
+keel: T is declared keel::optional<T>; use find<T>(), which may return nullptr
+telemetryd2.cpp:258:23: note: in instantiation of function template specialization
+'keel::uses<keel::optional<Metrics>, Aggregator, Config, CliArgs, Logger>::get<Metrics>' requested here
 ```
 
-### `After<T>`: order without access
+### `after<T>`: order without access
 
 The second kind of edge is the one hand-written lists are full of: "this must come after that", where *this* never calls *that*.
 
 `telemetryd` runs under a supervisor (systemd, say), which wants to know when the service is actually ready, so that it can start the things that depend on it. "Ready" means the exporter is connected. A `ReadyNotifier` component sends that signal in its `start()`. It must start after the exporter has started. But it never calls the exporter; it has nothing to ask it.
 
-You could list `Exporter` as a dependency and never use it. That's a lie on the class line: a reader could think it's a use, and it ties the notifier to the exporter's API for no reason. keel has a separate entry for it:
+You could list `Exporter` as a dependency and never use it. That's a lie in the declaration: a reader could think it's a use, and it ties the notifier to the exporter's API for no reason. keel has a separate declaration for it:
 
 ```cpp
-class ReadyNotifier : public keel::Component<keel::After<Exporter>> {
-    void start() override {
+class ReadyNotifier {
+public:
+    // using dependencies = none;
+    using ordering = keel::after<Exporter>;
+    using lifecycle = keel::stages<keel::start_stop>;
+    void start() {
         sd_notify("READY=1");  // notify systemd
     }
+    void stop() noexcept {}
 };
 ```
 
-`After<Exporter>` is an edge for ordering only: the notifier is constructed, initialized and started after the exporter, and stopped, deinitialized and destroyed before it.
+`after<Exporter>` is an edge for ordering only: the notifier is constructed and started after the exporter, and stopped and destroyed before it.
 
 Without that edge, `ReadyNotifier` could start and tell the supervisor "READY" before the exporter is ready to receive connections. The supervisor would then start everything that depends on `telemetryd` against a service that may still fail to come up.
 
-There's no access. Try it:
+There's no access: the `ordering` puts nothing in `d`. Try it in a notifier that also uses the logger:
 
 ```cpp
-    void start() override {
-        getComponent<Exporter>();
+    explicit ReadyNotifier(dependencies d) : logger_(d.get<Logger>()) {
+        d.get<Exporter>();
         // ...
 ```
 
 ```bash
-keel.hpp:541:27: error: static assertion failed due to requirement
-'!detail::contains<Exporter, keel::detail::TypeList<Exporter>>':
-keel: T is declared keel::After<T>, which is ordering only; replace it with T to use T
-telemetryd2.cpp:291:9: note: in instantiation of function template specialization
-'keel::Component<Logger, keel::After<Exporter>>::getComponent<Exporter>' requested here
+keel.hpp:600:31: error: static assertion failed due to requirement 'detail::alwaysFalse<Exporter>':
+keel: get<T>() requires T in this class's keel::uses<...>
+telemetryd2.cpp:300:11: note: in instantiation of function template specialization
+'keel::uses<Logger>::get<Exporter>' requested here
 ```
 
-And if `Exporter` isn't composed at all, `After<Exporter>` does nothing. There's nothing to come after.
+And if `Exporter` isn't composed at all, `after<Exporter>` does nothing. There's nothing to come after.
 
 The name is not an accident. I chose to follow the same split systemd makes between `Requires=` and `After=`. In the [systemd.unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) manual: "Note that requirement dependencies do not influence the order in which services are started or stopped." A unit can require another without an order, or be ordered after another without requiring it. systemd has been managing the lifecycle of whole services for a long time, and it found it needed both words. So do components.
 
@@ -446,17 +483,17 @@ I chose three separate entries instead of one with flags because each one is a d
 
 | You write | It promises | Access | Checked |
 |---|---|---|---|
-| `T` | "I use `T`; I can't work without it." | `getComponent<T>()`, a reference | `T` must be composed |
-| `keel::Optional<T>` | "I use `T` if it's there." | `findComponent<T>()`, a pointer | `getComponent` doesn't compile |
-| `keel::After<T>` | "I come after `T`, but don't touch it." | none | any access doesn't compile |
+| `uses<T>` | "I use `T`; I can't work without it." | `d.get<T>()`, a reference | `T` must be composed |
+| `uses<optional<T>>` | "I use `T` if it's there." | `d.find<T>()`, a pointer | `d.get<T>()` doesn't compile |
+| `after<T>` | "I come after `T`, but don't touch it." | none | any access doesn't compile |
 
-All three order the same way: if `T` is there, it comes first. What differs is what the component may do with it, and the compiler holds each component to what it declared. A reviewer reading `keel::Component<Logger, keel::After<Exporter>>` knows, without opening the `.cpp`, that the component logs and that its timing depends on the exporter, and nothing else.
+All three order the same way: if `T` is there, it comes first. What differs is what the component may do with it, and the compiler holds each component to what it declared. A reviewer reading `keel::uses<Logger>` and `keel::after<Exporter>` knows, without opening the `.cpp`, that the component logs and that its timing depends on the exporter, and nothing else.
 
 ## What the Compiler Still Can't Check
 
-Start with the components that have no edge between them. Their relative order is the list order, which is deterministic, but it isn't something you declared, and a reviewer can't see that the code relies on it. If the order matters, write the edge; that's what `After<T>` is for. Which brings up the one edge the compiler can't catch you leaving out. A missing use doesn't compile, because you call `getComponent` on it. A missing `After<T>` compiles fine, because there is nothing to call.
+Start with the components that have no edge between them. Their relative order is the list order, which is deterministic, but it isn't something you declared, and a reviewer can't see that the code relies on it. If the order matters, write the edge; that's what `after<T>` is for. Which brings up the one edge the compiler can't catch you leaving out. A missing use doesn't compile, because you call `d.get` on it. A missing `after<T>` compiles fine, because there is nothing to call.
 
-Of course, then there's what happens inside the hooks. keel guarantees that `Config` is initialized before `Logger::init()` runs. It can't check that the logger actually reads its level from it, or that a component that throws cleans up its partial work first. Threads are the sharpest case of this. The graph orders the hooks, not the threads you start in them. If the worker pool's `stop()` returns without joining, its threads keep running into the `deinit()`s of everything below. keel calls `stop()` at the right time. Making `stop()` actually stop is still your job.
+Of course, then there's what happens inside the hooks. keel guarantees that `Config` is constructed before `Logger`'s constructor runs. It can't check that the logger actually reads its level from it, or that a component that throws cleans up its partial work first. Threads are the sharpest case of this. The graph orders the hooks, not the threads you start in them. If the worker pool's `stop()` returns without joining, its threads keep running into the destructors of everything below. keel calls `stop()` at the right time. Making `stop()` actually stop is still your job.
 
 Finally, everything here assumes the set of components is known at compile time. Real applications often pick an implementation at runtime, from configuration. keel provides tooling for that, which we will see in a later post, but runtime choices cannot be checked by the compiler.
 
@@ -464,11 +501,11 @@ Finally, everything here assumes the set of components is known at compile time.
 
 The order an application starts and stops in is not something to maintain. It's a property of the dependency graph, and a hand-written order is a copy of that graph. Worse, it's four copies: construction, init, start and shutdown, kept in different places, and nothing checks that they agree. Copies drift, and the shutdown copy drifts quietly.
 
-Once every component declares what it needs as types, the graph is in the code, and the order is a sort the compiler can compute. A cycle stops being a hang or a crash at startup and becomes a compile error that names only the components on it. Splitting each component's life into resources (`init()`/`deinit()`) and activity (`start()`/`stop()`) means nothing runs while something is half set up, nothing is released while something still runs, and a failed startup rolls back to nothing. And because not every edge is a use, keel has three words for three promises: a dependency, an `Optional<T>`, and an `After<T>`.
+Once every component declares what it needs as types, the graph is in the code, and the order is a sort the compiler can compute. A cycle stops being a hang or a crash at startup and becomes a compile error that names only the components on it. Splitting each component's life into resources (constructor and destructor) and activity (`start()`/`stop()`) means nothing runs while something is half set up, nothing is released while something still runs, and a failed startup rolls back to nothing. And because not every edge is a use, keel has three words for three promises: a dependency, an `optional<T>`, and an `after<T>`.
 
 So far every component in `telemetryd` has been a concrete class, and every one of them always runs. Real applications depend on interfaces, swap implementations for tests, and let configuration decide what runs. We will see how to do that later in this series.
 
-The complete example for this post is on [Compiler Explorer](https://godbolt.org/z/qE19z6xY6). Run it with `--offline` to see a rollback, or with `-DMISTAKE=1` in the compiler flags to see the cycle. Then move things around in the composition list and watch the order not change.
+The complete example for this post is on [Compiler Explorer](https://godbolt.org/z/54EWGW4b7). Run it with `--offline` to see a rollback, or with `-DMISTAKE=1` in the compiler flags to see the cycle. Then move things around in the composition list and watch the order not change.
 
 Write the edges down. Let the compiler do the sorting.
 

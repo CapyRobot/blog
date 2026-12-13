@@ -13,6 +13,8 @@ description: Why C++ applications grow god classes, and how to structure one ins
 3. {% post_link keel_3 %}
 4. `... WIP ...`
 
+*Updated 2026-12-12: the code and the API are updated to keel 0.3.*
+
 ---
 
 Every C++ application I've worked on had to answer the same questions: who creates the parts, who wires them together, and in which order they come up and go down. And every time, the answer was written by hand: a constructor that builds everything, a list of `init()` calls, a shutdown sequence that someone once got wrong and patched with a comment.
@@ -189,10 +191,10 @@ The gap, as far as I can tell: **nobody starts from `main()` and builds up to th
 The first idea is to give each subsystem its own class, with a lifecycle, instead of making it a member of something bigger.
 
 > **Definition:** A **component** is an object that lives for the whole application, owns
-> some state or resource, has a lifecycle (it is initialized and deinitialized), and
+> some state or resource, has a lifecycle (it comes up and goes down in order), and
 > exists once per application.
 
-In `telemetryd`: the command-line arguments, the config, the logger, the device manager (open device handles), the worker pool (threads), the aggregator (in-memory metrics) and the exporter (a network client). Seven components.
+In `telemetryd`: the config, the logger, the device manager (open device handles), the worker pool (threads), the aggregator (in-memory metrics) and the exporter (a network client). Six components. The command-line arguments belong to `main()`, which hands them to the components that need them.
 
 What is not a component: value types, algorithms, per-request or per-sample objects, small helpers. A `Sample` is not a component. A moving-average filter is not a component. Those live *inside* components, as plain C++.
 
@@ -211,31 +213,29 @@ Three questions get you most of the way:
 
 Quick check on `telemetryd`: `WorkerPool` owns threads (yes). `Aggregator` hides the aggregation policy (yes). A `RetryPolicy` struct with three fields? No: that's a value, it goes into `Config` or `Exporter`.
 
-### Two-phase initialization
+### Construction in dependency order
 
-A component has a constructor and an `init()`, plus the matching `deinit()` and destructor. Why not do everything in the constructor, RAII-style?
+A component has at least a constructor and a destructor, and that's a minimum lifecycle. The constructor acquires its resources and may throw; the destructor releases them. Plain RAII. What changes compared to a member of the god class is *when* they run: **a component is constructed after everything it uses and destroyed before it**. Its dependencies are there in its constructor and still there in its destructor, without anybody ordering the constructors by hand. The composition root constructs the components in dependency order and, if a constructor throws, destroys exactly the ones that were built, in reverse.
 
-Construction only stores arguments, so it's cheap and can't fail. `init()` is where a component acquires its resources and finds its dependencies, and it may throw. What makes the split worth it is that **all components exist before any of them initializes**. A component can look up its dependencies in `init()` without anybody ordering the constructors by hand. The composition root initializes them in dependency order and, if one fails, deinitializes exactly the ones that came up, in reverse.
+A member-initializer list gets you part of this: construction in order, destruction in reverse. But it's the order you wrote, and nothing checks it. It also can't express when activity begins and ends. The exporter must not start sending before everything it reads from is ready, and the worker pool must stop running jobs before the logger it writes to goes away. Components can opt into other lifecycle stages for that, like `start()` and `stop()`. This post only needs the constructor and the destructor.
 
-A member-initializer list gets you part of this: construction in order, destruction in reverse. What it can't express is when activity begins and ends. The exporter must not start sending before everything it reads from is ready, and the worker pool must stop running jobs before the logger it writes to goes away. Components get `start()` and `stop()` hooks for that; this post only needs `init()` and `deinit()`.
+There is no second phase: no `init()`, and no window where a component exists but isn't usable yet. Everything *inside* a component stays plain RAII, too.
 
-This is a known critique of two-phase init, and it's a fair one: there's a window where an object exists but isn't usable. I accept that trade-off for components only, because the composition root owns that window and the code that uses a component never sees it: the root constructs and initializes all components in one call, and dependencies are reachable only from `init()` on. Everything *inside* a component stays plain RAII.
-
-From here on I'll use [keel](https://github.com/mcreduardo/keel), the single header from the introduction. A component derives from `keel::Component<Dependencies...>` and overrides the hooks it needs:
+From here on I'll use [keel](https://github.com/mcreduardo/keel), the single header from the introduction. A component is a plain class. It declares what it uses in a nested alias, and its constructor takes that declaration:
 
 ```cpp
 // A component. Logger uses Config
-class Logger : public keel::Component<Config> {
+class Logger {
 public:
-    void info(const std::string& message) const;
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies d) { info("logger up, config " + d.get<Config>().path()); }
+    ~Logger() { info("logger down"); }
 
-private:
-    void init() override { info("logger up, config " + getComponent<Config>().path()); }
-    void deinit() noexcept override { info("logger down"); }
+    void info(const std::string& message) const;
 };
 ```
 
-`start()` and `stop()` are optional. Some applications need them, many don't, and this post only uses `init()` and `deinit()`.
+`start()` and `stop()` are opt-in. A component that wants them must explicitly declare it within keel. Some applications need them, many don't. We won't use them until the next post.
 
 ## The Composition Root: `main()` Only Wires
 
@@ -245,21 +245,23 @@ Here is `telemetryd`'s:
 
 ```cpp
 // The composition root.
-using Telemetryd = keel::App<Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config, CliArgs>;
+using Telemetryd = keel::app<
+    keel::composition<keel::external<CliArgs>, Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config>>;
 
 int main(int argc, char** argv) try {
-    return keel::run<Telemetryd>(&Exporter::run, argc, argv);
+    CliArgs args(argc, argv);
+    return keel::run<Telemetryd>(&Exporter::run, args);
 } catch (const std::exception& e) {
     std::fprintf(stderr, "telemetryd: %s\n", e.what());
     return 1;
 }
 ```
 
-**That's the whole architecture, readable in one screen.** Seven components, one line. `keel::run` constructs them all, initializes them, calls `Exporter::run`, and then deinitializes and destroys everything in reverse, even if something throws halfway through.
+**That's the whole architecture, readable in one screen.** Six components and the command line, one list. `keel::external<CliArgs>` says that `main()` owns the command line and passes it in. `keel::run` constructs the components in dependency order, calls `Exporter::run`, and then destroys everything in reverse, even if something throws halfway through.
 
-Compare that to the god class. The `Application` *knew* about telemetry: its members, its constructor, its accessors were all specific to this program. The owner here is generic. It knows nothing about devices or exporters. The only thing specific to `telemetryd` is a list. From that list and the dependencies each component declares, keel constructs and initializes everything in the right order.
+Compare that to the god class. The `Application` *knew* about telemetry: its members, its constructor, its accessors were all specific to this program. The owner here is generic. It knows nothing about devices or exporters. The only thing specific to `telemetryd` is a list. From that list and the dependencies each component declares, keel constructs everything in the right order.
 
-Notice the order of that list. `Exporter` comes first and `CliArgs` last, which is backwards from what has to happen. It doesn't matter: keel computes the init order from the dependencies the components declare, and the run looks like this:
+Notice the order of that list. `Exporter` comes first among the components and `Config` last, which is backwards from what has to happen. It doesn't matter: keel computes the construction order from the dependencies the components declare, and the run looks like this:
 
 ```
 [info] logger up, config telemetryd.conf
@@ -282,6 +284,8 @@ The worker pool shuts down before the logger, every time, no matter how anybody 
 
 How keel derives that order is the subject of the next post. In this one, the important part is where the order comes *from*: the dependencies. Which brings us to the core idea.
 
+Also note that keel separates the composition (`keel::composition`) from the runtime executor (`keel::app`). The composition root is where all static validation and ordering happens. The runtime executor is where the components are actually constructed and run.
+
 ## Dependencies as Types
 
 Components need each other. `Exporter` needs the `Aggregator` and the `Logger`. How does it get to them without `#include "application.h"` and the keys to everything?
@@ -289,63 +293,59 @@ Components need each other. `Exporter` needs the `Aggregator` and the `Logger`. 
 The answer: **a component declares its dependencies in its type**, and can reach only those.
 
 ```cpp
-// Exporter declares what it uses, on the class line.
-class Exporter : public keel::Component<Aggregator, Config, CliArgs, Logger> {
+// Exporter declares what it uses, in its first line.
+class Exporter {
 public:
+    using dependencies = keel::uses<Aggregator, Config, CliArgs, Logger>;
+    explicit Exporter(dependencies d)
+        : aggregator_(d.get<Aggregator>()), logger_(d.get<Logger>()), endpoint_(d.get<Config>().endpoint()),
+          rounds_(d.get<CliArgs>().rounds()) {}
+
     int run() {
         for (int i = 0; i < rounds_; ++i) {
-            const double mean = aggregator_->collect();
-            logger_->info("export to " + endpoint_ + ": mean=" + std::to_string(mean));
+            const double mean = aggregator_.collect();
+            logger_.info("export to " + endpoint_ + ": mean=" + std::to_string(mean));
         }
         return 0;
     }
 
 private:
-    void init() override {
-        aggregator_ = &getComponent<Aggregator>();
-        logger_ = &getComponent<Logger>();
-        endpoint_ = getComponent<Config>().endpoint();
-        rounds_ = getComponent<CliArgs>().rounds();
-    }
-
-    Aggregator* aggregator_ = nullptr;
-    const Logger* logger_ = nullptr;
+    Aggregator& aggregator_;
+    const Logger& logger_;
     std::string endpoint_;
-    int rounds_ = 0;
+    int rounds_;
 };
 ```
 
-Read just the first line: `Exporter` uses `Aggregator`, `Config`, `CliArgs` and `Logger`. That's the complete list, and you didn't open a `.cpp` to learn it.
+Read just the `dependencies` line: `Exporter` uses `Aggregator`, `Config`, `CliArgs` and `Logger`. That's the complete list, and you didn't open a `.cpp` to learn it.
 
-Inside, `getComponent<T>()` returns the dependency. In `init()`, every declared dependency is already initialized. The pattern is to fetch them once, keep the pointers, and never look them up on a hot path.
+The constructor receives them: `d.get<T>()` returns a reference to the dependency, already constructed. The pattern is to keep the references as members; `d` itself only lives as long as the constructor.
 
 Now the part that makes this more than a convention. Let's say someone needs the device names in the exporter and takes the shortcut:
 
 ```cpp
-    void init() override {
-        // ...
-        getComponent<DeviceManager>();  // not declared
+    explicit Exporter(dependencies d) : /* ... */ {
+        d.get<DeviceManager>();  // not declared
     }
 ```
 
 ```bash
-keel.hpp:548:27: error: static assertion failed due to requirement
-'detail::contains<DeviceManager, keel::detail::TypeList<Aggregator, Config, CliArgs, Logger>>':
-keel: getComponent<T>() requires T to be listed in this component's keel::Component<...>
-telemetryd.cpp:228:9: note: in instantiation of function template specialization
-'keel::Component<Aggregator, Config, CliArgs, Logger>::getComponent<DeviceManager>' requested here
+keel.hpp:600:31: error: static assertion failed due to requirement 'detail::alwaysFalse<DeviceManager>':
+keel: get<T>() requires T in this class's keel::uses<...>
+telemetryd.cpp:215:11: note: in instantiation of function template specialization
+'keel::uses<Aggregator, Config, CliArgs, Logger>::get<DeviceManager>' requested here
 ```
 
-It doesn't compile. The error names the type you asked for and the list you declared. The only way to use `DeviceManager` from `Exporter` is to add it to the class line, where everybody sees it, including the reviewer.
+It doesn't compile. The error names the type you asked for and the list you declared. The only way to use `DeviceManager` from `Exporter` is to add it to the `dependencies` line, where everybody sees it, including the reviewer.
 
 The same check runs the other way, in the composition root. Remove `WorkerPool` from the list in `main()`, and:
 
 ```bash
-keel.hpp:804:19: error: static assertion failed due to requirement
+keel.hpp:1212:19: error: static assertion failed due to requirement
 'fixed<keel::detail::MissingDependency<Aggregator, WorkerPool>>': keel: missing dependency: the
-Component in MissingDependency<Component, Dependency> needs Dependency, and no composed
-component is or provides it.
-keel.hpp:753:19: note: in instantiation of template class
+Component in MissingDependency<Component, Dependency> needs Dependency, and no component of the
+composition is or provides it.
+keel.hpp:1085:19: note: in instantiation of template class
 'keel::detail::MissingDependency<Aggregator, WorkerPool>' requested here
 ```
 
@@ -353,24 +353,26 @@ keel.hpp:753:19: note: in instantiation of template class
 
 ### What this buys you
 
-You can see what a component needs from its header, and nobody can add a dependency silently: it's a change to the class line, which shows up in the diff and in code review. The application can't be incomplete either, because a missing component is a compile error that names both sides. The graph lives in the types, so tools can extract it and draw it. Coding agents get the same treatment. One that reaches for an undeclared component gets a compile error with the fix in it, so it has to change the declaration, and you see that.
+You can see what a component needs from its header, and nobody can add a dependency silently: it's a change to the `dependencies` line, which shows up in the diff and in code review. The application can't be incomplete either, because a missing component is a compile error that names both sides. The graph lives in the types, so tools can extract it and draw it. Coding agents get the same treatment. One that reaches for an undeclared component gets a compile error with the fix in it, so it has to change the declaration, and you see that.
 
-The declarations can stay light, too. The listed types may be forward-declared in the header. You only need the full definition where you call `getComponent<T>()`, typically in the `.cpp`. So declaring dependencies doesn't bring back the include hairball, and the physical structure can stay as clean as the runtime one.
+The declarations can stay light, too. The listed types may be forward-declared in the header. You only need the full definitions where the constructor reads them, typically in the `.cpp`, and where the application is composed. So declaring dependencies doesn't bring back the include hairball, and the physical structure can stay as clean as the runtime one.
 
 ### "Isn't This a Service Locator?"
 
-Yes. `getComponent<T>()` looks things up at runtime, and that has a name: the *service locator*. Mark Seemann famously calls it [an anti-pattern](https://blog.ploeh.dk/2010/02/03/ServiceLocatorisanAnti-Pattern/), and his main argument is that a service locator hides dependencies: you can't see what a class needs from its API, and a missing one fails at runtime.
+It looks like one. `d.get<T>()` asks for a dependency by type, and that has a name: the *service locator*. Mark Seemann famously calls it [an anti-pattern](https://blog.ploeh.dk/2010/02/03/ServiceLocatorisanAnti-Pattern/), and his main argument is that a service locator hides dependencies: you can't see what a class needs from its API, and a missing one fails at runtime.
 
-Not the case here. The dependencies are in the class declaration. Using an undeclared one doesn't compile. A missing one doesn't compile. **The objection is about hidden, unchecked dependencies, and these are neither.** It's a locator whose list is declared and checked.
+Not the case here. The dependencies are in the class declaration, and that declaration is the constructor's parameter. Using an undeclared one doesn't compile. A missing one doesn't compile. **The objection is about hidden, unchecked dependencies, and these are neither.** And `d` holds exactly what was declared, only while the constructor runs, so there is nothing to look things up in afterwards. It's closer to constructor injection, with the parameter list declared as a type.
 
 There is more to that debate (constructor injection, DI containers, what Seemann gets right), but I don't want to fight the whole battle here.
 
-### Why Not Constructor Injection?
+### Why Not Plain Constructor Injection?
 
-The usual alternative is to pass dependencies to the constructor: `Exporter(Aggregator&, Config&, Logger&)`. It's a good pattern for ordinary classes, and inside components I use it all the time. For components, it falls short in two ways.
+The usual alternative is to pass dependencies to the constructor as plain parameters: `Exporter(Aggregator&, Config&, Logger&)`. It's a good pattern for ordinary classes, and inside components I use it all the time. keel's components get their dependencies through the constructor too, but as one declared type instead of a parameter list. For components, plain parameters fall short in three ways.
 
-- A lifecycle is more than construction. Components need `init`, `start`, `stop` and
-  `deinit` in a consistent order, with rollback on failure. Constructor injection only orders construction.
+- The list can't be checked exactly. C++20 can't read a constructor's signature; a library
+  can only ask whether the class is constructible from some values. That lets a by-value parameter (a silent copy) through, and the list is written twice. With the declaration as the parameter, it's written once and checked exactly. C++26 reflections will fix that.
+- A lifecycle can be more than construction. Some components need `start` and `stop` (and more)
+  around it, in a consistent order, with rollback on failure. Constructor injection only orders construction.
 - Something has to call the constructors in the right order. You can write that order
   by hand in `main()`, and with a few components it can be perfectly clean. But it's code you don't need: the order is already implied by the dependencies, and a hand-written copy is one more thing to keep in sync. Every new component or dependency means editing it, and when someone gets it wrong, it still compiles. keel derives the order from the declarations instead, so it can't drift.
 
@@ -382,22 +384,27 @@ My first plan was to show a do-it-yourself implementation here. But this post is
 
 ```cpp
 template <class... Dependencies>
-class Component : public ComponentBase {
-protected:
+class uses {
+public:
+    explicit uses(Dependencies&... dependencies) : dependencies_(&dependencies...) {}
+
     template <class T>
-    T& getComponent() const {
+    T& get() const {
         static_assert((std::is_same_v<T, Dependencies> || ...),
-                      "T is not listed in this component's Component<...>");
-        return static_cast<T&>(*lookup(typeid(T)));
+                      "T is not listed in this component's uses<...>");
+        return *std::get<T*>(dependencies_);
     }
+
+private:
+    std::tuple<Dependencies*...> dependencies_;
 };
 ```
 
-Everything else is bookkeeping: a registry of components by type, `init()` in order, `deinit()` in reverse, and undoing what was done when an `init()` fails.
+Everything else is bookkeeping: storage for every component, construction in dependency order, destruction in reverse, and undoing what was done when a constructor throws.
 
 If you'd rather see all of it, read [keel](https://github.com/mcreduardo/keel). It is one header, and simple enough to read. Copy the pieces you want; the MIT license lets you.
 
-One warning if you build your own. The easy version keeps the order of the lines. Put the logger below the worker pool, and the pool initializes before the logger it uses; on shutdown the logger goes first, while the pool's threads still log. Nothing notices. That's the god class's shutdown bug, rebuilt in a cleaner-looking codebase. **The order is a graph, not a list.**
+One warning if you build your own. The easy version keeps the order of the lines. Put the logger below the worker pool, and the pool is constructed before the logger it uses; on shutdown the logger goes first, while the pool's threads still log. Nothing notices. That's the god class's shutdown bug, rebuilt in a cleaner-looking codebase. **The order is a graph, not a list.**
 
 ## `telemetryd`, Before and After
 
@@ -412,7 +419,7 @@ Put the two versions side by side.
 
 **After: components.**
 
-- One header per component, with its dependencies on the class line.
+- One header per component, with its dependencies in its declaration.
 - `main()` is one list, in any order.
 - Startup and shutdown order are derived; reordering can't break them.
 - An undeclared use, or a missing component, doesn't compile.
@@ -423,9 +430,9 @@ And this is the dependency graph of `telemetryd`, which you can now read straigh
 
 A few things became easy that weren't before:
 
-- "Who uses the `Logger`?" Grep for `Logger` on class lines. Or ask the compiler: remove
+- "Who uses the `Logger`?" Grep for `Logger` in `keel::uses` lines. Or ask the compiler: remove
   it from the composition, and every user is named in an error.
-- Adding a component is a new class with its dependencies on line one, plus one name in
+- Adding a component is a new class that declares its dependencies, plus one name in
   the composition root. No constructor to edit, no accessor to add.
 - Testing `Aggregator` means composing a smaller application: `Aggregator`, plus fake
   devices and a small worker pool. The composition is checked like any other.
@@ -438,7 +445,7 @@ Structure has a cost. Here's when I wouldn't pay it.
 - Libraries. A library doesn't own the application, so it shouldn't impose an
   application model on its users.
 - Fine-grained objects and hot paths. Components are coarse. Don't make every class a
-  component, and don't call `getComponent` per sample. Resolve dependencies once in `init()` and keep the pointer.
+  component. A component takes its dependencies once, in its constructor; the hot path inside it is plain C++.
 - When you already have a framework that owns the application. Qt, Unreal and friends have
   their own models of objects and lifetimes.
 
@@ -450,12 +457,12 @@ Structure has a cost. Here's when I wouldn't pay it.
    tens per application, plain C++ inside.
 3. **The composition root** is the one place that lists and owns them. Ideally, `main()`
    is the architecture, readable in one screen.
-4. **Dependencies as types** put each component's needs on its class line, where the
-   compiler checks them and reviewers see them. A service locator with declared, checked dependencies doesn't hide anything.
+4. **Dependencies as types** put each component's needs in its class declaration, where the
+   compiler checks them and reviewers see them. The constructor receives exactly what's declared, and nothing is hidden.
 5. **The order is a graph, not a list.** Writing it by hand is the god class's shutdown bug, waiting to happen.
 
 You can build all of this yourself. But I've already done it for you, with what the core leaves out: the composition checked at compile time, the order derived from the graph, and one clear error per mistake. That's [keel](https://github.com/mcreduardo/keel), one header.
 
-The complete `telemetryd` example is on [Compiler Explorer](https://godbolt.org/z/35K3ah1x5). Build and run it in your browser. Try removing a component from the composition, or using one you didn't declare, and read what the compiler tells you.
+The complete `telemetryd` example is on [Compiler Explorer](https://godbolt.org/z/53oo9Td1T). Build and run it in your browser. Try removing a component from the composition, or using one you didn't declare, and read what the compiler tells you.
 
 > Next: {% post_link keel_2 %}
