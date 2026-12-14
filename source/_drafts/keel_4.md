@@ -55,94 +55,17 @@ DRAFT 1 (2026-11-11). Open items for the author:
       style pass (was ~4.2k). Still long for the published style; see the split proposal below.
 -->
 
-@ai-comment Split proposal, like post 2 was split: (0) "Configurability With What You Already Have" alone → "Configurability with what you already have", ending on its three limits (short, like the service-locator post); (a) "Interfaces Without Glue" + "Build Variants" → "Interfaces and build variants"; (b) "Choices That Only Configuration Can Make" through "Why the Design Looks Like This" → "Configuration is a runtime decision. Composition isn't." (could split again with "Why the Design Looks Like This" on its own, as "Let configuration fail only at declared points"); (c) "Testing by Composing Less" → "Testing by composing less", with the first Compiler Explorer block.
-
-
-
 Every application has an `if (config.useX)` somewhere. The question is where. The easy answer is an `if` wherever the question comes up. I've done it, many times, and it works until the `if`s are everywhere and nobody knows which combination ships.
 
-This post is about the other answer: put variation in the composition root and in a small number of declared places, and keep the compiler's promise everywhere else. It starts with what the earlier posts already give you, a component that picks its backend in its constructor, which is usually enough. Then it moves the variation where the compiler can see it: interfaces, build variants, and, for choices only configuration can make, a small boot stage that reads the configuration before the rest is built. And a test is just a smaller composition.
+This post is about the other answer: put variation in the composition root and in a small number of declared places, and keep the compiler's promise everywhere else. It starts with interfaces, so a component can depend on what something does instead of which class does it. Then build variants, the cheapest answer when the choice is known before you build. Then choices only configuration can make: first with what the earlier posts already give you, a component that picks its backend in its constructor, which is usually enough, and then, when it isn't, a small boot stage that reads the configuration before the rest is built. And a test is just a smaller composition.
 
 In case you skipped the previous posts, I built [keel](https://github.com/mcreduardo/keel), a library for application composition with type-checked dependencies. `telemetryd` became a set of components that declare their dependencies in the class and, since keel 0.3, take them in their constructor (`explicit C(dependencies d)`), and a composition root that lists them. If it compiles, every component gets what it asked for, and the startup and shutdown order follow from the graph.
 
 That promise held so far because every component was exactly one class, always there. Real applications don't stay that simple. Online devices export over HTTPS, offline devices write to a file. The bench build talks to simulated hardware. A test wants the aggregator without the devices. Each of those is a question of *variation*: who provides this, in which build, under which configuration?
 
-## Configurability With What You Already Have
-
-Start with the most common case. The same image ships to every device, and a line in the config file decides how the summary leaves the process: `http` posts it to the collector, `file` appends it to a local file, `off` drops it. `http` needs a `TlsContext`, which loads a client certificate; offline devices don't have one provisioned. `file` needs `Storage`, the local data directory, which every device has.
-
-You don't need anything new for this. The components from the earlier posts are enough: `Exporter` stays the one component that exports, and the choice becomes a plain C++ backend behind it, created in its constructor:
-
-```cpp
-struct ExportBackend {  // plain C++, not a component
-    virtual ~ExportBackend() = default;
-    virtual void send(double mean) = 0;
-};
-class HttpBackend : public ExportBackend { /* POST to the collector, using TlsContext */ };
-class FileBackend : public ExportBackend { /* append to a file in Storage */ };
-class NullBackend : public ExportBackend { void send(double) override {} };  // export is off
-
-class Exporter {
-public:
-    using dependencies = keel::uses<Aggregator, Config, CliArgs, Logger, TlsContext, Storage>;
-    explicit Exporter(dependencies d) : aggregator_(d.get<Aggregator>()), rounds_(d.get<CliArgs>().rounds()) {
-        const Config& config = d.get<Config>();
-        const std::string& mode = config.exportMode();
-        if (mode == "http") {
-            backend_ = std::make_unique<HttpBackend>(config.endpoint(), d.get<TlsContext>(), d.get<Logger>());
-        } else if (mode == "file") {
-            backend_ = std::make_unique<FileBackend>(d.get<Storage>());
-        } else if (mode == "off") {
-            backend_ = std::make_unique<NullBackend>();
-        } else {
-            throw std::runtime_error("unknown export mode '" + mode + "' in " + config.path());
-        }
-    }
-
-    int run() {
-        for (int i = 0; i < rounds_; ++i) backend_->send(aggregator_.collect());
-        return 0;
-    }
-
-private:
-    Aggregator& aggregator_;
-    int rounds_;
-    std::unique_ptr<ExportBackend> backend_;
-};
-```
-
-The component hides a factory, and it gets a lot right. Nobody else changes: `main()`, the composition root and every other component are the same as before. The graph stays fully static, and the compiler's promise holds without exceptions. It's plain C++; anyone who reads the class understands it. And a bad config value is an ordinary error, in your code, with your message, and the usual rollback:
-
-```
-$ ./telemetryd --export ftp
-[info] logger up, config telemetryd.conf
-[info] tls: loaded client.pem for collector.local:9000
-[info] storage at /var/lib/telemetryd
-...
-[info] logger down
-telemetryd: unknown export mode 'ftp' in telemetryd.conf
-```
-
-Use this when the backends share their dependencies, or when the union is cheap and can't fail. In my experience, that's most of the time: a cache that is Redis or in-memory, a compressor that is zstd or none, a clock that is real or replayed. One component, an `if` in its constructor, done.
-
-### Where it stops being enough
-
-Look at that log again. The mode was wrong, and TLS still came up first. That's the first limit: the component's dependency list is the union of every backend's. `Exporter` lists `TlsContext` and `Storage` because one backend needs each, so both are composed and constructed on every device. Run it with `--export file`, and the same `tls: loaded client.pem` line shows up. On a real offline device without a certificate, that's a `TlsContext` constructor that throws, and a device that won't boot.
-
-There's no fix from inside the component. Its dependency list is part of a type, fixed at compile time, and `TlsContext` is in it. Declaring it `keel::optional<TlsContext>` only helps if something can leave `TlsContext` out, and with what the earlier posts give you, nothing can. The configuration is read in `Exporter`'s constructor, after everything it lists is already built.
-
-The second limit: the backends aren't components. `HttpBackend` has no `start()` or `stop()` that keel calls; `Exporter` forwards them by hand if they matter. It isn't in `init_order()`, in the startup timings, or in the graph, where `Exporter` is one box with edges to everything any backend might use:
-
-![telemetryd with a backend chosen inside Exporter: Exporter is one node with edges to TlsContext and Storage](/images/posts/keel_4/telemetryd-factory.svg)
-<!-- diagram source: telemetryd-factory.dot, from app.to_dot() (examples/telemetryd_factory.cpp, -DPRINT_DOT, --export file). Render: dot -Tsvg telemetryd-factory.dot -o telemetryd-factory.svg -->
-
-The third: a test can pick a backend, but it can't replace `Exporter` itself. Everything that uses `Exporter` gets the real one, with its real dependencies.
-
-Each limit has the same cause. The variation lives inside a component, where the graph can't see it. The rest of this post moves it out, one step at a time: first interfaces, so a component can depend on *what* something does instead of *which class* does it, then choices made by configuration between components.
-
 ## Interfaces Without Glue: `implements<I>`
 
-So far, every dependency named a concrete class. `Aggregator` needs a `DeviceManager`, and there is exactly one. That stops working the moment there are two ways to do the same job as components, the way the backends above want to be. So the export loop shouldn't know *how* a summary leaves the process. The first post's `Exporter` keeps its loop and is renamed `Publisher`; the sending moves behind an interface, the backend interface from above, and it takes the name `Exporter`:
+So far, every dependency named a concrete class. `Aggregator` needs a `DeviceManager`, and there is exactly one. That stops working the moment there are two ways to do the same job. Online devices post the summary to a collector over HTTPS; offline devices append it to a local file. The export loop shouldn't know *how* a summary leaves the process. So the first post's `Exporter` keeps its loop and is renamed `Publisher`, and the sending moves behind an interface that takes the name `Exporter`:
 
 @ai-comment The rename keeps the outline's names (Exporter interface, HttpExporter/FileExporter). If renaming post 1's component feels like a trick, the alternative is to keep `Exporter` and call the interface `Sink`; all examples would change.
 
@@ -288,11 +211,79 @@ static_assert(!keel::is_valid<keel::composition<Core, TlsContext, HttpExporter, 
 
 ## Choices That Only Configuration Can Make
 
-Sometimes it isn't known. The same image ships to every device, and a line in the config file decides whether this one exports over HTTPS or to a file. Or a field engineer switches a device to offline mode because its uplink is broken. These are decided after `main()` starts, by reading a file.
+Sometimes the answer isn't known when you build. The same image ships to every device, and a line in the config file decides how the summary leaves the process: `http` posts it to the collector, `file` appends it to a local file, `off` drops it. Or a field engineer switches a device to offline mode because its uplink is broken. These are decided after `main()` starts, by reading a file. `http` needs a `TlsContext`, which loads a client certificate; offline devices don't have one provisioned. `file` needs `Storage`, the local data directory, which every device has.
+
+### A backend inside a component
+
+You don't need anything new for this. `Publisher` stays the one component that exports, and it creates the configured `Exporter` in its constructor, as a plain C++ object rather than a component:
+
+```cpp
+// Implementations of the Exporter interface, as plain C++ classes, not components.
+class HttpBackend : public Exporter { /* POST to the collector, using TlsContext */ };
+class FileBackend : public Exporter { /* append to a file in Storage */ };
+class NullBackend : public Exporter { void send(double) override {} };  // export is off
+
+class Publisher {
+public:
+    using dependencies = keel::uses<Aggregator, Config, CliArgs, Logger, TlsContext, Storage>;
+    explicit Publisher(dependencies d) : aggregator_(d.get<Aggregator>()), rounds_(d.get<CliArgs>().rounds()) {
+        const Config& config = d.get<Config>();
+        const std::string& mode = config.exportMode();
+        if (mode == "http") {
+            exporter_ = std::make_unique<HttpBackend>(config.endpoint(), d.get<TlsContext>(), d.get<Logger>());
+        } else if (mode == "file") {
+            exporter_ = std::make_unique<FileBackend>(d.get<Storage>());
+        } else if (mode == "off") {
+            exporter_ = std::make_unique<NullBackend>();
+        } else {
+            throw std::runtime_error("unknown export mode '" + mode + "' in " + config.path());
+        }
+    }
+
+    int run() {
+        for (int i = 0; i < rounds_; ++i) exporter_->send(aggregator_.collect());
+        return 0;
+    }
+
+private:
+    Aggregator& aggregator_;
+    int rounds_;
+    std::unique_ptr<Exporter> exporter_;
+};
+```
+
+The component hides a factory, and it gets a lot right. Nobody else changes: `main()`, the composition root and every other component are the same as before. The graph stays fully static, and the compiler's promise holds without exceptions. It's plain C++; anyone who reads the class understands it. And a bad config value is an ordinary error, in your code, with your message, and the usual rollback:
+
+```
+$ ./telemetryd --export ftp
+[info] logger up, config telemetryd.conf
+[info] tls: loaded client.pem for collector.local:9000
+[info] storage at /var/lib/telemetryd
+...
+[info] logger down
+telemetryd: unknown export mode 'ftp' in telemetryd.conf
+```
+
+Use this when the backends share their dependencies, or when the union is cheap and can't fail. In my experience, that's most of the time: a cache that is Redis or in-memory, a compressor that is zstd or none, a clock that is real or replayed. One component, an `if` in its constructor, done.
+
+### Where it stops being enough
+
+Look at that log again. The mode was wrong, and TLS still came up first. That's the first limit: the component's dependency list is the union of every backend's. `Publisher` lists `TlsContext` and `Storage` because one backend needs each, so both are composed and constructed on every device. Run it with `--export file`, and the same `tls: loaded client.pem` line shows up. On a real offline device without a certificate, that's a `TlsContext` constructor that throws, and a device that won't boot.
+
+There's no fix from inside the component. Its dependency list is part of a type, fixed at compile time, and `TlsContext` is in it. Declaring it `keel::optional<TlsContext>` only helps if something can leave `TlsContext` out, and with what the earlier posts give you, nothing can. The configuration is read in `Publisher`'s constructor, after everything it lists is already built.
+
+The second limit: the backends aren't components. `HttpBackend` has no `start()` or `stop()` that keel calls; `Publisher` forwards them by hand if they matter. It isn't in `init_order()`, in the startup timings, or in the graph, where `Publisher` is one box with edges to everything any backend might use:
+
+![telemetryd with a backend chosen inside Publisher: Publisher is one node with edges to TlsContext and Storage](/images/posts/keel_4/telemetryd-factory.svg)
+<!-- diagram source: telemetryd-factory.dot, from app.to_dot() (examples/telemetryd_factory.cpp, -DPRINT_DOT, --export file). Render: dot -Tsvg telemetryd-factory.dot -o telemetryd-factory.svg -->
+
+The third: a test can pick a backend through the configuration, but it can't hand `Publisher` a fake `Exporter`. `Publisher` builds its own.
+
+Each limit has the same cause. The variation lives inside a component, where the graph can't see it. The interface is already there: `HttpExporter` and `FileExporter`, the components from the interfaces section, do the same jobs as the backends. What's missing is a way for configuration to choose between components.
+
+### Keeping the check
 
 And here's the tension. A keel composition is a type. It's fixed at compile time, and that's exactly why the compiler can check it. The config file is read at runtime, in `Config`'s constructor. Configuration can't add a component to a type. So how do you let configuration choose without giving up the check?
-
-@ai-comment `keel::Boot<>` and `keel::Choice<>` are on keel's main branch (commits 3dd66e9, a1dd3f9, 8d3badc, 2026-12-10), not in a release yet: publish after a keel release that has them, and link that version. Listings and output below come from examples/telemetryd_choice.cpp against that keel.
 
 Look at the build variants again. `main()` picks `Online` or `Offline` before anything is constructed, and each one is fully checked. That's exactly what we want, except that `main()` has to know the answer, and the answer is in a file that `Config` reads, after `CliArgs` says where the file is and whether `--export` overrides it. To make the choice in `main()`, you'd build `Config` by hand, before keel, and lose the rollback and the graph for the first part of your application.
 
