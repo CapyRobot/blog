@@ -83,41 +83,41 @@ The runtime graph is the easier one to trust, because the compiler checks it. So
 A popular way to avoid writing a composition root is to let components register themselves. Each implementation has a static object in its `.cpp` whose constructor adds a factory to a global registry, before `main()` runs. `main()` looks the factory up by name, from the config, and never mentions the concrete type. It looks elegant: add a file, get a feature.
 
 ```cpp
-// http_exporter.cpp, in libexporters.a
+// http_sink.cpp, in libsinks.a
 namespace {
-class HttpExporter : public Exporter {
+class HttpSink : public Sink {
 public:
     void send(double mean) override { std::printf("http: POST mean=%.1f\n", mean); }
 };
 
 // Runs before main(), if the linker keeps this object file.
-const ExporterRegistrar registrar("http", [] { return std::make_unique<HttpExporter>(); });
+const SinkRegistrar registrar("http", [] { return std::make_unique<HttpSink>(); });
 }  // namespace
 ```
 
-Put `http_exporter.cpp` and `file_exporter.cpp` in a static library, link it the obvious way, and run it:
+Put `http_sink.cpp` and `file_sink.cpp` in a static library, link it the obvious way, and run it:
 
 ```bash
-$ clang++ build/main.o build/libexporters.a -o build/telemetryd
+$ clang++ build/main.o build/libsinks.a -o build/telemetryd
 $ ./build/telemetryd http
-registered exporters:
-telemetryd: no exporter named 'http'
+registered sinks:
+telemetryd: no sink named 'http'
 ```
 
-Both exporters are gone. No error, no warning. The code is in the library; it just isn't in the program.
+Both sinks are gone. No error, no warning. The code is in the library; it just isn't in the program.
 
-That's not a linker bug. A static library is an archive of object files, and the linker pulls an object file out of it only if it defines a symbol that something already in the link needs. Nothing refers to `http_exporter.o`: the whole point of self-registration is that nobody names `HttpExporter`. So the linker never pulls it in, and the static `registrar` never runs. The same code works when the `.cpp` files are compiled straight into the executable, which is why this bug tends to appear the day someone moves the code into a library.
+That's not a linker bug. A static library is an archive of object files, and the linker pulls an object file out of it only if it defines a symbol that something already in the link needs. Nothing refers to `http_sink.o`: the whole point of self-registration is that nobody names `HttpSink`. So the linker never pulls it in, and the static `registrar` never runs. The same code works when the `.cpp` files are compiled straight into the executable, which is why this bug tends to appear the day someone moves the code into a library.
 
 The usual fix is to tell the linker to take everything:
 
 ```bash
-$ clang++ build/main.o -Wl,-force_load,build/libexporters.a -o build/telemetryd-whole
+$ clang++ build/main.o -Wl,-force_load,build/libsinks.a -o build/telemetryd-whole
 $ ./build/telemetryd-whole http
-registered exporters: file http
+registered sinks: file http
 http: POST mean=21.0
 ```
 
-On Linux the flag is `-Wl,--whole-archive libexporters.a -Wl,--no-whole-archive` ([GNU ld](https://sourceware.org/binutils/docs/ld/Options.html)), and MSVC has [`/WHOLEARCHIVE`](https://learn.microsoft.com/en-us/cpp/build/reference/wholearchive-include-all-library-object-files).
+On Linux the flag is `-Wl,--whole-archive libsinks.a -Wl,--no-whole-archive` ([GNU ld](https://sourceware.org/binutils/docs/ld/Options.html)), and MSVC has [`/WHOLEARCHIVE`](https://learn.microsoft.com/en-us/cpp/build/reference/wholearchive-include-all-library-object-files).
 
 <!-- TODO: link the complete demo (examples/linker/, with build.sh) in a gist or repo -->
 
@@ -131,29 +131,29 @@ Now the same situation with components and a composition root. The components li
 
 ```cpp
 // main.cpp: the composition root names every component, so the linker keeps them.
-#include "http_exporter.hpp"
+#include "http_sink.hpp"
 #include "logger.hpp"
 
 #include <keel.hpp>
 
-using Telemetryd = keel::app<keel::composition<HttpExporter, Logger>>;
+using Telemetryd = keel::app<keel::composition<HttpSink, Logger>>;
 
-int main() { return keel::run<Telemetryd>(&HttpExporter::run); }
+int main() { return keel::run<Telemetryd>(&HttpSink::run); }
 ```
 
 ```bash
 $ clang++ -std=c++20 -I<keel> -pthread composed/main.cpp build/libtelemetry.a -o build/telemetryd-composed
 $ ./build/telemetryd-composed
-[info] http exporter up
+[info] http sink up
 [info] http: POST mean=21.0
 ```
 
-No flags. `main()` names `HttpExporter`, so it constructs one and calls its `run()`, so it needs both, so the linker pulls in `http_exporter.o`. The library also contains a `FileExporter` that this program doesn't compose, and that one is left out, which is exactly right:
+No flags. `main()` names `HttpSink`, so it constructs one and calls its `run()`, so it needs both, so the linker pulls in `http_sink.o`. The library also contains a `FileSink` that this program doesn't compose, and that one is left out, which is exactly right:
 
 ```bash
-$ nm -C build/telemetryd-composed | grep -oE '(HttpExporter|FileExporter|Logger)::[A-Za-z]+' | sort -u
-HttpExporter::HttpExporter
-HttpExporter::run
+$ nm -C build/telemetryd-composed | grep -oE '(HttpSink|FileSink|Logger)::[A-Za-z]+' | sort -u
+HttpSink::HttpSink
+HttpSink::run
 Logger::info
 ```
 
