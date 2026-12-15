@@ -4,6 +4,7 @@ id: a-checked-service-locator
 date: 2026-12-06
 tags:
  - C++
+ - keel
 enable_comments: true
 description: Why a service locator with checked dependencies loses most of what made it an anti-pattern.
 ---

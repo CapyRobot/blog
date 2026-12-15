@@ -4,6 +4,7 @@ id: main-is-an-architecture-decision
 date: 2026-11-11
 tags:
  - C++
+ - keel
 enable_comments: true
 description: Why C++ applications grow god classes, and how to structure one instead. Components with a lifecycle, a composition root in main(), and dependencies declared as types that the compiler checks, so the init and shutdown order is derived for you. Introduces keel, a single-header C++20 library built on these ideas.
 ---

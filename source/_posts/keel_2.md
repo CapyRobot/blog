@@ -4,6 +4,7 @@ id: the-order-is-a-graph
 date: 2026-12-05
 tags:
  - C++
+ - keel
 enable_comments: true
 description: Startup and shutdown order is a property of the dependency graph, and a hand-written order is a copy of it that drifts. How declared dependencies let the compiler derive the order, report cycles by name, and roll back a failed startup. Constructors and destructors vs start/stop. Optional and after edges.
 ---

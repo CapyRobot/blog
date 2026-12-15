@@ -1,9 +1,10 @@
 ---
-title: Structuring a C++ Application - Configuration is a runtime decision. Composition isn't.
-id: configuration-is-a-runtime-decision
-date: 2026-12-13
+title: Structuring a C++ Application - Interfaces, variants, and testing
+id: interfaces-variants-and-testing
+date: 2026-12-18
 tags:
  - C++
+ - keel
 enable_comments: true
 description: "Interfaces, build variants, choices made at boot, and testing by composing less: where variation belongs, and how keel keeps every variant checked at compile time."
 ---
@@ -12,43 +13,9 @@ description: "Interfaces, build variants, choices made at boot, and testing by c
 2. {% post_link keel_2 %}
 3. {% post_link keel_3 %}
 4. ► {% post_title %}
-5. {% post_link keel_5 %}
 6. `... WIP ...`
 
 ---
-<!--
-DRAFT 1 (2026-11-11). Open items for the author:
-
-- [ ] Title. Using "Configuration is a runtime decision. Composition isn't." Outline
-      alternatives: "Interfaces, variants, and testing"; "Choosing implementations without
-      losing the compiler".
-- [ ] Compiler Explorer: two TODO blocks below ("Testing by Composing Less" and the closing).
-      Paste each into godbolt.org with a fixed Clang version and -std=c++20, add the short
-      links, and delete the blocks. Execution arguments for the closing one: --export file --rounds 2.
-- [ ] The listings are trimmed from examples/*.cpp, which compile against keel 0.3 (keel/include,
-      d6ad83e) with Apple clang 17 (-std=c++20 -Wall -Wextra, no warnings).
-      Compiler errors and run output regenerated from those files on 2026-12-12, paths trimmed;
-      keel.hpp line numbers are from the single header (keel/keel.hpp) and will change with the
-      release. Not checked with GCC or MSVC.
-- [ ] keel::boot<> and keel::choice<> come with keel 0.3, which isn't released yet: publish after
-      the 0.3 release. examples/telemetryd_choice.cpp is the runnable example; examples/use-cases.cpp has
-      compositions from other fields, checked by keel at compile time (declarations only).
-- [ ] "Why the Design Looks Like This" shows class heads from keel's design before 0.1.0
-      (enabled() on every component; Alternative<I> in the dependency list). They are marked
-      as the earlier design in the text and do NOT compile. They're
-      illustrative, not in examples/.
-- [ ] This is now post 4 (after the order-is-a-graph post and the service-locator post, both
-      published). The order-is-a-graph post introduces optional<T> and after<T>, but doesn't say
-      how the declarations got where they are; the design section here tells that story.
-- [ ] Diagrams: telemetryd-factory.svg and telemetryd-choice.svg (both 2026-12-12) come from
-      app.to_dot() (examples built with -DPRINT_DOT, run with --export file; log lines removed);
-      where-variation-lives.dot is hand-written. Regenerate with
-      `dot -Tsvg X.dot -o X.svg`.
-- [ ] "How it works, if you build your own" (2026-12-14): the sketch is
-      examples/choice_check_sketch.cpp (static_asserts for the three telemetryd cases).
-- [ ] Length: ~4.0k words of prose without code blocks and output after the 2026-12-10
-      style pass (was ~4.2k). Still long for the published style; see the split proposal below.
--->
 
 Every application has an `if (config.useX)` somewhere. The question is where. The easy answer is an `if` wherever the question comes up. It works just fine until the `if`s are too many and nobody knows which combination ships.
 
@@ -654,4 +621,4 @@ The complete `telemetryd` with a choice is on [Compiler Explorer](https://godbol
 
 Decide at compile time what you can. Declare where you can't.
 
-> Next (WIP): what the linker does to your components.
+> Next (WIP): once the structure is declared, the component graph comes for free: keep it honest in CI, draw it, and use it to cut boot time.
