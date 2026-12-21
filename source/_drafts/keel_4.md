@@ -1,7 +1,7 @@
 ---
 title: Structuring a C++ Application - Interfaces, variants, and testing
 id: interfaces-variants-and-testing
-date: 2026-12-18
+date: 2026-12-21
 tags:
  - C++
  - keel
@@ -13,22 +13,24 @@ description: "Interfaces, build variants, choices made at boot, and testing by c
 2. {% post_link keel_2 %}
 3. {% post_link keel_3 %}
 4. ► {% post_title %}
-6. `... WIP ...`
+5. `... WIP ...`
 
 ---
 
-Every application has an `if (config.useX)` somewhere. The question is where. The easy answer is an `if` wherever the question comes up. It works just fine until the `if`s are too many and nobody knows which combination ships.
+Every large application has an `if (config.useX)` somewhere. The question is where. The easy answer is an `if` statement wherever the question comes up. It works just fine until the `if`s are too many and it is hard to know which combination ships.
 
-This post is about the other answer: put variation in the composition root and in a small number of declared places, and keep the compiler's promise everywhere else. It starts with interfaces, so a component can depend on what something does instead of which class does it. Then build variants, the cheapest answer when the choice is known before you build. Then choices only configuration can make: first with what the earlier posts already give you, a component that picks its backend in its constructor, which is usually enough, and then, when it isn't, a small boot stage that reads the configuration before the rest is built. Finally, we see that testing within this design is easy; a test is just a smaller composition.
+If you are following this series, you know how heavily we rely on static composition to catch issues at compile time. Configurability that changes composition makes a single static list impossible.
 
-In case you skipped the previous posts, I built [keel](https://github.com/mcreduardo/keel), a library for application composition with type-checked dependencies. `telemetryd` became a set of components that declare their dependencies in the class and take them in their constructor, and a composition root that lists them. If it compiles, every component gets what it asked for, and the startup and shutdown order follow from the graph.
+This post is about fitting that variability into our static composition while keeping all the benefits we have seen so far. Put variation in the composition root and in a small number of declared places, and keep the compiler's promise everywhere else. It starts with interfaces, so a component can depend on what something does instead of which class does it. Then build variants, the cheapest answer when the choice is known before you build. Then choices only configuration can make. Finally, we see that testing within this design is easy; a test is just a smaller composition.
+
+To recap, I built [keel](https://github.com/mcreduardo/keel), a library for application composition with type-checked dependencies. `telemetryd` became a set of components that declare their dependencies in the class and take them in their constructor, and a composition root that lists them. If it compiles, every component gets what it asked for, and the startup and shutdown order follow from the graph.
 
 That promise held so far because every component was exactly one class, always there. Real applications don't stay that simple. Online devices export over HTTPS, offline devices write to a file. The bench build talks to simulated hardware. A test wants the aggregator without the devices. Each of those is a question of *variation*: who provides this, in which build, under which configuration?
 
-> Between the last and this post, keel 0.3 is released, and the examples in the entire series are updated to use it. The syntax changes, but the semantics stay the same. Some of the changes are:
+> Between the last post and this one, keel 0.3 was released, and the examples in the entire series were updated to use it. The syntax changes, but the semantics stay the same. Some of the changes are:
 > - Components now take their dependencies in their constructor, rather than through a `getComponent<T>()` helper.
 > - The `init()` and `deinit()` stages are gone, and related work must happen in the constructor and destructor.
-> - keel traits like `uses<>` and `after<>` are now type aliases, not base classes.
+> - keel declarations like `uses<>` and `after<>` are now type aliases in the class (`using dependencies = keel::uses<...>;`), not base classes.
 
 ## Interfaces Without Glue: `implements<I>`
 
@@ -108,11 +110,11 @@ public:
     using provides = keel::implements<Sink>; // isn't this redundant?
 ```
 
-Deriving from `Sink` could be enough, keel would look for any composed class that derives from `Sink` and use it. I decided against it for two reasons.
+Deriving from `Sink` could be enough: keel would look for any composed class that derives from `Sink` and use it. I decided against it for two reasons.
 
-First, a dependency resolves to the exact type, or to a component that *declares* it provides that type. Nothing else. A class that happens to derive from `Sink` (a test helper, an adapter, a subclass someone added for a different reason) would otherwise become the sink silently. We avoid a class of mistakes on the cost of one extra line.
+First, a dependency resolves to the exact type, or to a component that *declares* it provides that type. Nothing else. A class that happens to derive from `Sink` (a test helper, an adapter, a subclass someone added for a different reason) would otherwise become the sink silently. We avoid a class of mistakes at the cost of one extra line.
 
-Secondly, deriving from an interface and providing it are different things, and sometimes you want only the first. Say the HTTP sink should retry on failure. The retry logic doesn't belong in HttpSink, so it goes in a decorator that wraps it:
+Secondly, deriving from an interface and providing it are different things, and sometimes you want only the first. Say the HTTP sink should retry on failure. The retry logic doesn't belong in `HttpSink`, so it goes in a decorator that wraps it:
 
 ```cpp
 class HttpSink : public Sink { /* no implements<Sink>: it's wrapped, not provided */ };
@@ -128,11 +130,11 @@ private:
 };
 ```
 
-Both classes are a Sink, and both are composed. If deriving were enough, keel would have two candidates and no way to tell which one Exporter should get. With implements<>, the answer is one line in the class that provides it: Exporter gets the retrying sink, and the HTTP sink is just a part of it.
+Both classes are a `Sink`, and both are composed. If deriving were enough, keel would have two candidates and no way to tell which one `Exporter` should get. With `implements<>`, the answer is one line in the class that provides it: `Exporter` gets the retrying sink, and the HTTP sink is just a part of it.
 
 ### All of them: `all<I>`
 
-Sometimes "the one" is wrong, and you want every provider: all the health checks, all the routes, all the plugins. That's `keel::all<I>`. As we saw right above, `uses<I>` would stop the build if there more than one; ambiguity is not allowed.
+Sometimes "the one" is wrong, and you want every provider: all the health checks, all the routes, all the plugins. That's `keel::all<I>`. As we saw right above, `uses<I>` would stop the build if there were more than one; ambiguity is not allowed.
 
 ```cpp
 class HealthReport {
@@ -184,7 +186,6 @@ There's a catch with templated compositions. Templates are checked when they're 
 static_assert(keel::require_valid<keel::composition<Core, TlsContext, HttpSink>>);
 static_assert(keel::require_valid<keel::composition<Core, Storage, FileSink>>);
 ```
-
 
 ## Choices That Only Configuration Can Make
 
@@ -297,7 +298,7 @@ struct ExportBackend : keel::choice<Http, FileSink, NullSink> {
 };
 ```
 
-`HttpSink`, `FileSink` and `NullSink` are the ordinary providers of `Sink` from the build variants. Nothing about them changes, and `Exporter` still lists plain `Sink`. It never learns there was a choice.
+`HttpSink` and `FileSink` are the ordinary providers of `Sink` from the build variants. Nothing about them changes, and `Exporter` still lists plain `Sink`. It never learns there was a choice.
 
 `choose` is a plain static function. Its parameters say what the decision reads, so `Config` must be a boot component (or an external), and the compiler checks that. If the decision needs more, add a parameter. It returns exactly one option: `select<T>` compiles only for a `T` in the list, so "none" or "two" can't happen. A value that matches nothing is your exception, with your message, thrown before anything outside `boot<>` is constructed. Only the boot components roll back, and here they don't even log:
 
@@ -378,11 +379,11 @@ And remember that a component that isn't picked is still compiled in. If a featu
 
 | | Backend inside a component | `keel::choice<>` |
 |---|---|---|
-| Dependencies | The union of every backend's, always built. | Each option's own, built only when picked. |
+| Dependencies | The union of every backend's, always constructed. | Each option's own, constructed only when picked. |
 | Lifecycle | The component forwards it by hand. | Each option is a component. |
 | `init_order()`, timings, `to_dot()` | One box. | One box per component that exists. |
 | Tests | Pick a backend; the component stays real. | Compose the option you want, or a fake. |
-| Bad configuration | Your error, in the component's constructor. | Your error, in `choose`, before the rest is built. |
+| Bad configuration | Your error, in the component's constructor. | Your error, in `choose`, before the rest is constructed. |
 | Needs from keel | Nothing. | `boot<>` and `choice<>`. |
 
 I start with the backend inside a component. I switch to a choice when the backends need different dependencies, especially ones that can't come up everywhere, or when each one deserves its own lifecycle.
@@ -391,7 +392,7 @@ I start with the backend inside a component. I switch to a choice when the backe
 
 The runtime side is the order loop from the previous post with one condition added. Construct the boot components, in that same order. Call each choice's `choose`. Then construct the rest, skipping every component that lives in an option that wasn't picked. Destroy whatever was built, in reverse. It's bookkeeping, not much else.
 
-The check is the interesting part. A required dependency must be built whatever the choices pick. That sounds like checking every combination of picks, and with several choices, the number of combinations is the product of their options: ten choices of three options each is 59'049 different applications. Checking each one is exponential, but you don't have to. Two rules make the choices independent: every choice is made at every boot, and it picks exactly one option. `choose` is code that runs at boot, so the compiler has to assume any combination of picks can happen. Then the question splits per choice.
+The check is the interesting part. A required dependency must be built whatever the choices pick. That sounds like checking every combination of picks, and with several choices, the number of combinations is the product of their options: ten choices of three options each is 59,049 different applications. Checking each one is exponential, but you don't have to. Two rules make the choices independent: every choice is made at every boot, and it picks exactly one option. `choose` is code that runs at boot, so the compiler has to assume any combination of picks can happen. Then the question splits per choice.
 
 A required `T` is built whatever the choices pick if
 1. a provider is in the main list,
@@ -453,13 +454,13 @@ constexpr bool alwaysProvided(const std::array<ComponentInfo, NumberOfComponents
 }
 ```
 
-`componentInfo` comes from the composition, one array per dependency type `T`, the same way the adjacency matrix did in the previous post. The cost is one pass over the components per option, for each dependency: it grows with the *sum* of the options, not their product. For ten choices of three, that's 30 passes, not 59'049 applications. For `telemetryd`, `Exporter`'s `Sink` passes, because every option of `ExportBackend` provides one. A new main list component depending on `TlsContext` fails, because only the HTTP option has it, and that's the `NotInEveryRun` error. `HttpSink`'s `TlsContext` passes, because the two are in the same option.
+`componentInfo` comes from the composition, one array per dependency type `T`, the same way the adjacency matrix did in the previous post. The cost is one pass over the components per option, for each dependency: it grows with the *sum* of the options, not their product. For ten choices of three, that's 30 passes, not 59,049 applications. For `telemetryd`, `Exporter`'s `Sink` passes, because every option of `ExportBackend` provides one. A new main-list component depending on `TlsContext` fails, because only the HTTP option has it, and that's the `NotInEveryRun` error. `HttpSink`'s `TlsContext` passes, because the two are in the same option.
 
 The real check does a little more with the same idea. "At most one provider" counts instead of asking yes or no: the providers in the main list, plus, for each choice, the most that any single option brings. And the error names the choice that can leave `T` out. It's still linear in the number of options.
 
 ## Why the Design Looks Like This
 
-I took me a while to arrive at the design of `boot<>` and `choice<>`. It's keel's third try. If you're curious, here's the story, how I initially implemented it, and why the current design is better.
+It took me a while to arrive at the design of `boot<>` and `choice<>`. It's keel's third try. If you're curious, here's the story, how I initially implemented it, and why the current design is better.
 
 ### The first version: `enabled()` on every component
 
@@ -484,13 +485,13 @@ Two smaller problems made it worse. Picture a `Logger` with an accessor of its o
 
 So switching off became opt-in. keel 0.2.0 had `keel::Conditional`, a base class with one pure virtual function, `bool enabled() const`, and `keel::Alternative<I>`, a base class next to `Provides<I>`. Only components that derive from `Conditional` are asked, the compiler forces the right signature, and nothing may require a conditional component. That closed the hole.
 
-It still composed everything. Every alternative was constructed, and so were its dependencies, so a disabled `HttpSink` didn't stop `TlsContext` from loading a certificate. To keep TLS off, `TlsContext` had to be conditional itself, on the same setting (coupling in the component implementation level). Then `HttpSink` couldn't require it, because nothing may require a conditional component, so it took `Optional<TlsContext>` and checked it in its own `enabled()`. Two functions had to agree about one setting, and every alternative needed two marker bases. It was correct, and it was hard to explain.
+It still composed everything. Every alternative was constructed, and so were its dependencies, so a disabled `HttpSink` didn't stop `TlsContext` from loading a certificate. To keep TLS off, `TlsContext` had to be conditional itself, on the same setting (coupling at the level of the component implementations). Then `HttpSink` couldn't require it, because nothing may require a conditional component, so it took `Optional<TlsContext>` and checked it in its own `enabled()`. Two functions had to agree about one setting, and every alternative needed two marker bases. It was correct, and it was hard to explain.
 
-**Validation of optional components was fully done in runtime. And not by keel, but by the application code.**
+**Validation of optional components was fully done at runtime. And not by keel, but by the application code.**
 
 ### The third version: decide before building
 
-I was not happy with the design, but I had not put much effort into fixing it since it worked. Composition issues at runtime are loud and clear, and the silent ones are silent and likely not noticed.
+I was not happy with the design, but I had not put much effort into fixing it since it worked. The composition errors it caught at runtime were loud and clear; the ones it missed were silent, and likely never noticed.
 
 Then keel 0.3 came and removed the `init()` phase, pushing initialization to construction time. That forced me to rethink the design. `enabled()` was asked after construction, so keel had to construct everything that might be asked. Making the decision first, with only the boot components up, removes the reason to build the rest. Options become plain components, the decision is one function you can read, and "turned off" means "never constructed".
 
@@ -571,7 +572,7 @@ void aggregatorAveragesTheDevices() {
 }
 ```
 
-`WorkerPool` is the real one, with real threads. It's cheap, and a fake would test less. Fakes are useful for what's slow, flaky or physical (devices, network, clocks). Also for injecting errors and logic hard to achieve with a real implementation.
+`WorkerPool` is the real one, with real threads. It's cheap, and a fake would test less. Fakes are useful for what's slow, flaky or physical (devices, network, clocks). Also for injecting errors or behavior that's hard to get from a real implementation.
 
 The same trick works one level up. `Exporter` needs a `Sink`, so the test gives it one that records what it was sent. And since a component takes its dependencies in its constructor, the component under test doesn't even need to be composed: the test constructs it, with the fake and the aggregator from the smaller app:
 
@@ -598,8 +599,6 @@ Each test composition is checked like the production one. When `Aggregator` gain
 
 You can find the examples above in [Compiler Explorer](https://godbolt.org/z/5sYEEMMK6) and try them yourself.
 
-
-
 ### Where this stops
 
 Components are coarse, and so are these tests. They check that the parts fit and that a component does its job with its neighbors. The logic *inside* a component (the averaging, a retry policy, a parser) is plain C++ in plain classes, and it gets ordinary unit tests, without keel. If you find yourself composing an application to test a function, the function wants to move out of the component.
@@ -608,10 +607,10 @@ Components are coarse, and so are these tests. They check that the parts fit and
 
 Depend on interfaces, and bind them in the composition root. A component declares what it needs, and apart from that, what it provides. Two providers of the same interface are a build error for ambiguity, not a coin toss.
 
-Where variation lives: build time (which composition), boot (which option is picked), inside a component (plain C++):
-
-![](/images/posts/keel_4/where-variation-lives.svg)
-<!-- diagram source: where-variation-lives.dot (hand-written). Render: dot -Tsvg where-variation-lives.dot -o where-variation-lives.svg -->
+Where variation lives:
+1. Build time (which composition). Each composition is a static list of components that is checked at compile time.
+2. Boot time (`keel::choice<>`). The choice is a function that is called at initialization time. The variation is explicitly declared in the composition and all options are validated at compile time.
+3. Inside a component, in user code. Plain C++. A factory of backends for example.
 
 Prefer build-time variants. Separate compositions cost nothing at runtime, are fully checked, and leave out what isn't composed; guard every one of them with `require_valid`. For choices only configuration can make, start with the backend inside a component, and use a `keel::choice<>` when the backends need different dependencies or their own lifecycle: bring up only what the decision reads, decide, then build the rest. Either way, let configuration fail only at declared points.
 
