@@ -51,7 +51,7 @@ A cannon launching corn silage to 40 m/s to validate a high-speed camera system.
 
 ![](/images/about/jd.jpg)
 
-Collecting data from weed detection AI models I trained as part of my internship at John Deere.
+Collecting data for weed detection models I trained as part of my internship at John Deere.
 
 ![](/images/about/lawn-weed-detection.jpg)
 
