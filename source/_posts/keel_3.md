@@ -12,7 +12,8 @@ description: Why a service locator with checked dependencies loses most of what 
 1. {% post_link keel_1 %}
 2. {% post_link keel_2 %}
 3. ► {% post_title %}
-4. `... WIP ...`
+4. {% post_link keel_4 %}
+5. `... WIP ...`
 
 *Updated 2026-12-12: this post was written before keel 0.3. I kept the older discussion for completeness since it is still relevant for other implementations of the same pattern, and added notes about the newer design.*
 
@@ -130,4 +131,4 @@ Yes, keel's `getComponent<T>()` was a service locator. But what made the service
 
 keel 0.3 removed both. Once the constructor became the initialization, the same checked declaration could become the constructor's parameter: constructor injection, with the order and the lifecycle still derived from the graph.
 
-> Next (WIP): component interfaces, swapping implementations for tests, and letting configuration decide what runs.
+> Next: {% post_link keel_4 %}

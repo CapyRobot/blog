@@ -12,7 +12,8 @@ description: Startup and shutdown order is a property of the dependency graph, a
 1. {% post_link keel_1 %}
 2. ► {% post_title %}
 3. {% post_link keel_3 %}
-4. `... WIP ...`
+4. {% post_link keel_4 %}
+5. `... WIP ...`
 
 *Updated 2026-12-12:*
 - *The code and the API are updated to keel 0.3.*

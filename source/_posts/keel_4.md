@@ -6,7 +6,7 @@ tags:
  - C++
  - keel
 enable_comments: true
-description: "Interfaces, build variants, choices made at boot, and testing by composing less: where variation belongs, and how keel keeps every variant checked at compile time."
+description: "Interfaces, so a component can depend on what something does instead of which class does it. How to fit variation into the application initialization: build variants, choices made at boot, and how to check every variant at compile time. Finally, how to use fakes and test by composing less."
 ---
 
 1. {% post_link keel_1 %}
