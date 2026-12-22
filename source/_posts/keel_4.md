@@ -13,7 +13,7 @@ description: "Interfaces, so a component can depend on what something does inste
 2. {% post_link keel_2 %}
 3. {% post_link keel_3 %}
 4. ► {% post_title %}
-5. `... WIP ...`
+5. {% post_link keel_5 %}
 
 ---
 
@@ -620,4 +620,4 @@ The complete `telemetryd` with a choice is on [Compiler Explorer](https://godbol
 
 Decide at compile time what you can. Declare where you can't.
 
-> Next (WIP): once the structure is declared, the component graph comes for free: keep it honest in CI, draw it, and use it to cut boot time.
+> Next: {% post_link keel_5 %}

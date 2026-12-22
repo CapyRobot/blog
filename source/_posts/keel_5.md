@@ -1,12 +1,12 @@
 ---
 title: Structuring a C++ Application - Putting the Graph to Work
 id: putting-the-graph-to-work
-date: 2027-01-05
+date: 2026-12-22
 tags:
  - C++
  - keel
 enable_comments: true
-description: "Once the structure is declared, the component graph comes for free: keep it honest in CI, draw it, and use it to cut boot time."
+description: "Once the structure is declared, the component graph comes for free: keep it honest in CI, draw it, and use it to cut init time."
 ---
 
 1. {% post_link keel_1 %}
@@ -17,7 +17,7 @@ description: "Once the structure is declared, the component graph comes for free
 
 ---
 
-The previous posts declared the structure of an application in its types: the components, what each one uses, and one composition root that lists them. That's a graph, and the compiler already checks it on every build. This post is about what else it's good for, once it's there: keeping it honest in CI, drawing it, and using it to cut boot time.
+The previous posts declared the structure of an application in its types: the components, what each one uses, and one composition root that lists them. That's a graph, and the compiler already checks it on every build. This post is about what else it's good for, once it's there: keeping it honest in CI, drawing it, and using it to cut initialization time.
 
 In case you skipped the previous posts, I built [keel](https://github.com/mcreduardo/keel), a library for application composition with type-checked dependencies. An application is made of *components*: coarse objects that live as long as the application and have a lifecycle. One place, the *composition root*, lists them and owns them, and each component declares what it uses in its class, checked by the compiler.
 
@@ -25,7 +25,7 @@ The examples use a `telemetryd` variant with three devices (`Imu`, `Gps`, `Baro`
 
 ## Keeping the Graph Honest in CI
 
-A graph you check once is a graph that drifts. The graph is already checked on every build, for the things keel knows about: a missing dependency, an undeclared use, a cycle. That's the floor. Three more checks cost little and catch what the floor doesn't.
+The graph is already checked on every build, but only for the things keel knows about: a missing dependency, an undeclared use, a cycle. That's the floor. Three more checks cost little and catch what the floor doesn't.
 
 ### Guard every variant
 
@@ -149,9 +149,9 @@ for (std::string_view name : Telemetryd::init_order())
 
 `init_order()` is `constexpr`, so it costs nothing, and it makes a startup log from the field answer "what came up before what?" without access to the source. Because the order is known at compile time, a test can also `static_assert` on it.
 
-## Boot Time: Measure, Then Parallelize
+## Initialization Time: Measure, Then Parallelize
 
-Boot time is where the graph pays for itself in a way a manager notices. Devices take time to open, a GPS takes time to get a fix, a TLS handshake takes a few round trips. Every embedded or edge product I've worked on had a boot budget, and the first version usually missed it.
+Devices take time to open, a GPS takes time to get a fix, a TLS handshake takes a few round trips. Every embedded or edge product I've worked on had an initialization budget, and the first version usually missed it.
 
 ### Measure first
 
@@ -184,7 +184,7 @@ construction timings (in the order the constructors finished):
 construction took 746 ms
 ```
 
-These are real measurements, from one run on my laptop. Take them as an illustration: `sleep_for` overshoots by a few milliseconds, and your devices aren't sleeps. The shape is what matters: four slow components, none of which depends on another, waiting in line.
+These are real measurements, from one run on my laptop. Take them as an illustration. The shape is what matters: four slow components, none of which depends on another, waiting in line.
 
 ### Then parallelize, from the graph
 
@@ -225,13 +225,13 @@ construction timings (in the order the constructors finished):
 construction took 333 ms
 ```
 
-From 746 ms to 333 ms, on the same laptop. The boot now takes about as long as the slowest chain, `Config → Logger → Gps → Aggregator → Exporter`, instead of the sum of everything.
+From 746 ms to 333 ms, on the same laptop. The initialization now takes about as long as the slowest chain, `Config → Logger → Gps → Aggregator → Exporter`, instead of the sum of everything.
 
 The sequential run is the same binary with `keel::disable_async_for_debugging` passed as the app's first constructor argument. It runs every component on the calling thread, in construction order, as if none had a thread of its own. That's handy beyond benchmarks: when a startup bug smells like a race, turn async off and see whether it goes away.
 
 The scheduling is driven by dependencies, not by levels: each listed component starts as soon as everything it's ordered after has finished, and the calling thread constructs the other components meanwhile. Stages such as `start()` still begin only after every constructor has finished, and everything goes down and is destroyed in reverse, as always; a listed component's stages and destructor run on its own thread. (`keel::parallel` is the other policy: every independent component at the same time, on a pool of threads.)
 
-Remember the `Imu -> Gps` edge from the graph snapshot? Here's its price. With the IMU waiting for the GPS, the two can't overlap anymore, and construction takes about 450 ms instead of about 330 ms (452–458 ms over four runs). A one-line change in a component's `dependencies`, 120 ms of boot. **An edge in the graph is a constraint on the schedule**, which is why I want every new one to show up in review.
+Remember the `Imu -> Gps` edge from the graph snapshot? Here's its price. With the IMU waiting for the GPS, the two can't overlap anymore, and construction takes about 450 ms instead of about 330 ms. A one-line change in a component's `dependencies`, 120 ms of init. **An edge in the graph is a constraint on the schedule**, which is a good enough reason alone to make me want every new one to show up in review.
 
 You can try it yourself on [Compiler Explorer](https://godbolt.org/z/YPvW8fdxq).
 
@@ -263,24 +263,13 @@ The composition root is context that fits on one screen. An agent, like a new te
 
 None of this makes review optional. An agent can also edit the `static_assert`, or update the snapshot to make CI green. That's why those files should be few, small, and owned. Changes to the composition root, the rules and the graph snapshot are the ones I'd route to a human reviewer every time, however the change was written.
 
-On most code review systems, that's a `OWNERS`/`CODEOWNERS` file. Give those few files an owner, and every change to them waits for that owner's review:
-
-```
-# CODEOWNERS: the files that define the architecture.
-/src/main.cpp                  @your-org/architecture   # the composition root
-/src/architecture_rules.hpp    @your-org/architecture   # the static_assert rules
-/telemetryd-boot.edges         @your-org/architecture   # the graph snapshot
-/tools/check-graph.sh          @your-org/architecture   # the check itself
-/.github/                      @your-org/architecture   # CI, and this file
-```
-
-Own the check and the CI workflow too, not just what they check. A snapshot nobody can change without review doesn't help if the step that compares it can be deleted. On GitHub, the owners' review is only required once branch protection turns on "Require review from Code Owners".
+On most code review systems, that's an `OWNERS`/`CODEOWNERS` file. Give those few files an owner, and every change to them waits for that owner's review.
 
 ## Key Takeaways
 
-A graph you check once drifts. Guard every shipped variant, write architecture rules as `static_assert`s, and diff a snapshot of the graph in every pull request. Draw the graph from the code with `to_dot()`, so the picture can't go out of date. And measure boot before you parallelize it: give the few slow, thread-safe components a thread of their own, and remember that every edge is a constraint on the schedule.
+A graph you check once drifts. Guard every shipped variant, write architecture rules as `static_assert`s, and diff a snapshot of the graph in every pull request. Draw the graph from the code with `to_dot()`, so the picture can't go out of date. And measure initialization time before you parallelize it: give the few slow, thread-safe components a thread of their own, and remember that every edge is a constraint on the schedule.
 
-The complete boot-time example is on [Compiler Explorer](https://godbolt.org/z/YPvW8fdxq). Run it with `--sync` to see the sequential boot, or with `--dot` to print the graph.
+The complete initialization time example is on [Compiler Explorer](https://godbolt.org/z/YPvW8fdxq). Run it with `--sync` to see the sequential initialization, or with `--dot` to print the graph.
 
 keel is on [GitHub](https://github.com/mcreduardo/keel). Use it, contribute to it, or tell me why it sucks.
 
